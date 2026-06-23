@@ -1,0 +1,384 @@
+{
+  "meta": {
+    "triage_path": "artifacts\\triage.json",
+    "wrong_sample_n": 80,
+    "min_rel": 0.12
+  },
+  "top1_freq": [
+    {
+      "doc_id": "statute:경비업법:제19조",
+      "count": 7
+    },
+    {
+      "doc_id": "statute:경비업법:제14조",
+      "count": 2
+    },
+    {
+      "doc_id": "rulecard:000034",
+      "count": 2
+    },
+    {
+      "doc_id": "statute:소방기본법:제10조",
+      "count": 2
+    },
+    {
+      "doc_id": "rulecard:001261",
+      "count": 2
+    },
+    {
+      "doc_id": "rulecard:001780",
+      "count": 2
+    },
+    {
+      "doc_id": "rulecard:000180",
+      "count": 2
+    },
+    {
+      "doc_id": "rulecard:000766",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:001116",
+      "count": 1
+    },
+    {
+      "doc_id": "statute:경비업법시행령:제7조의4",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:000602",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:001267",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:000911",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:001598",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:000729",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:000583",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:000983",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:001081",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:001564",
+      "count": 1
+    },
+    {
+      "doc_id": "rulecard:001559",
+      "count": 1
+    }
+  ],
+  "high_relevance_wrong": [
+    {
+      "id": "24",
+      "gold": "A",
+      "pred": "B",
+      "top1": {
+        "doc_id": "rulecard:001081",
+        "type": "rule_card",
+        "law": "형사소송법",
+        "article": null,
+        "relevance": 1.0
+      },
+      "query_head": "[Question] 형사소송법에 관한 설명으로 옳지 않은 것은?\n[Choices]\nA. 규문주의가 기본 소송구조이다.\nB. 국가소추주의를 규정하고 있다.\nC. 형법을 적용ㆍ실현하기 위한 절차를 규정하는 법률이다.\nD. 실체적 진실주의, 적법절차의 원칙…"
+    },
+    {
+      "id": "94",
+      "gold": "B",
+      "pred": "C",
+      "top1": {
+        "doc_id": "rulecard:000799",
+        "type": "rule_card",
+        "law": "형사소송법",
+        "article": null,
+        "relevance": 1.0
+      },
+      "query_head": "[Question] 상고심에 대한 설명으로 옳지 않은 것은?\n[Choices]\nA. 항소인이 항소 이유로 주장하거나 항소심이 직권으로 심판 대상으로 삼아 판단한 사항 이외의 사유는 상고 이유로 삼을 수 없고, 이를 상고심의 심판 범위에 포함시키는 것은…"
+    },
+    {
+      "id": "103",
+      "gold": "D",
+      "pred": "B",
+      "top1": {
+        "doc_id": "rulecard:001534",
+        "type": "rule_card",
+        "law": "형사소송법",
+        "article": null,
+        "relevance": 1.0
+      },
+      "query_head": "[Question] 면소 판결에 대한 설명으로 옳지 않은 것은?\n[Choices]\nA. 재심 대상 판결이 확정된 후에 형 선고의 효력을 상실케 하는 특별사면이 있었던 사건에 대하여 재심 개시 결정이 확정되어 재심심판 절차를 진행하는 법원은 면소 판결이…"
+    },
+    {
+      "id": "22",
+      "gold": "D",
+      "pred": "A",
+      "top1": {
+        "doc_id": "rulecard:000583",
+        "type": "rule_card",
+        "law": "형법",
+        "article": null,
+        "relevance": 0.963
+      },
+      "query_head": "[Question] 재산범죄에 대한 설명으로 옳은 것(○)과 옳지 않은 것(×)을 바르게 연결한 것은?\n[Choices]\nA. ○×○○\nB. ○ ○××\nC. ×○ ○×\nD. ××××…"
+    },
+    {
+      "id": "28",
+      "gold": "B",
+      "pred": "C",
+      "top1": {
+        "doc_id": "rulecard:001564",
+        "type": "rule_card",
+        "law": "형사소송법",
+        "article": "314",
+        "relevance": 0.95
+      },
+      "query_head": "[Question] 진술 증거의 증거능력에 대한 설명으로 옳지 않은 것은?\n[Choices]\nA. 임의성이 인정되지 아니하여 증거능력이 없는 진술 증거는 피고인이 증거로 함에 동의하더라도 증거로 삼을 수 없다.\nB. 참고인으로 조사를 받으면서 수사기관…"
+    },
+    {
+      "id": "140",
+      "gold": "A",
+      "pred": "C",
+      "top1": {
+        "doc_id": "rulecard:000427",
+        "type": "rule_card",
+        "law": "형사소송법",
+        "article": null,
+        "relevance": 0.8947
+      },
+      "query_head": "[Question] 공소사실의 특정에 대한 설명으로 옳지 않은 것은?\n[Choices]\nA. 약속어음 거래에서 백지식 배서나 교부에 의한 양도를 한 경우라도 위조 유가증권 행사죄의 범죄 사실에 어음거래의 상대방이나 이로 인한 피해자가 성명불상자로만 표…"
+    },
+    {
+      "id": "98",
+      "gold": "A",
+      "pred": "B",
+      "top1": {
+        "doc_id": "rulecard:001375",
+        "type": "rule_card",
+        "law": "형법",
+        "article": "33",
+        "relevance": 0.8667
+      },
+      "query_head": "[Question] 뇌물죄에 대한 설명으로 옳지 않은 것은?\n[Choices]\nA. 공무원이 직무와 관련하여 뇌물수수를 약속하고 퇴직 후 이를 수수한 경우에 뇌물 약속과 뇌물수수가 시간적으로 근접하여 연속되어 있는 때에는 형법 제129조 제1항의 뇌물…"
+    },
+    {
+      "id": "4",
+      "gold": "A",
+      "pred": "D",
+      "top1": {
+        "doc_id": "rulecard:001116",
+        "type": "rule_card",
+        "law": "형사소송법",
+        "article": null,
+        "relevance": 0.8333
+      },
+      "query_head": "[Question] 신뢰보호의 원칙에 대한 설명으로 옳은 것(○)과 옳지 않은 것(×)을 바르게 연결한 것은?\n[Choices]\nA. ×× ○ ○\nB. ○ ○× ○\nC. ○× ○×\nD. × ○ ○×…"
+    },
+    {
+      "id": "130",
+      "gold": "A",
+      "pred": "D",
+      "top1": {
+        "doc_id": "rulecard:000180",
+        "type": "rule_card",
+        "law": "헌법",
+        "article": null,
+        "relevance": 0.8333
+      },
+      "query_head": "[Question] 행정대집행법상 행정대집행에 대한 설명으로 옳은 것은?\n[Choices]\nA. 대집행 계고 시대 집행할 행위의 내용 및 범위는 반드시 대 집행계고서에 의해서만 특정되어야 하는 것은 아니다.\nB. 관계 법령에 위반하여 장례식장 영업을 …"
+    },
+    {
+      "id": "78",
+      "gold": "D",
+      "pred": "B",
+      "top1": {
+        "doc_id": "rulecard:000047",
+        "type": "rule_card",
+        "law": "헌법",
+        "article": null,
+        "relevance": 0.8261
+      },
+      "query_head": "[Question] 법치주의 원리의 파생원칙에 대한 설명으로 옳지 않은 것은?\n[Choices]\nA. 신뢰보호원칙의 위반 여부는 한편으로는 침해받은 신뢰 이익의 보호가치, 침해의 중한 정도, 신뢰침해의 방법 등과 다른 한 편으로는 새 입법을 통해 실현…"
+    }
+  ],
+  "lookup_statute_wrong": [
+    {
+      "id": "6",
+      "gold": "B",
+      "pred": "C",
+      "top1": {
+        "doc_id": "statute:경비업법:제19조",
+        "type": "statute",
+        "law": "경비업법",
+        "article": "제19조",
+        "relevance": 0.6792
+      },
+      "query_head": "[Question] 경비업법령상 6개월 이내의 기간을 정하여 영업의 전부 또는 일부에 대하여 경비업자에게 영업정지를 명할 수 있는 사유로 명시되지 않은 것은?\n[Choices]\nA. 경비원의 출동차량 등에 관한 규정을 위반한 때\nB. 배치경비원 인원 …"
+    },
+    {
+      "id": "33",
+      "gold": "B",
+      "pred": "C",
+      "top1": {
+        "doc_id": "statute:소방기본법:제10조",
+        "type": "statute",
+        "law": "소방기본법",
+        "article": "제10조",
+        "relevance": 0.5758
+      },
+      "query_head": "[Question] ｢소방기본법 시행규칙｣상 소방용수시설 및 비상소화장치의 설치기준으로 옳지 않은 것은?\n[Choices]\nA. 비상소화장치의 설치기준에 관한 세부 사항은 소방청장이 정한다.\nB. 소방청장은 설치된 소방용수시설에 대하여 소방용수 표지를…"
+    },
+    {
+      "id": "41",
+      "gold": "C",
+      "pred": "B",
+      "top1": {
+        "doc_id": "statute:경비업법:제19조",
+        "type": "statute",
+        "law": "경비업법",
+        "article": "제19조",
+        "relevance": 0.5
+      },
+      "query_head": "[Question] 경비업법령상 허가관청이 경비업 허가를 취소해야 하는 경우가 아닌 것은?\n[Choices]\nA. 허가받은 경비업무외의 업무에 경비원을 종사하게 한 때\nB. 정당한 사유없이 허가를 받은 날부터 1년 이내에 경비 도급실적이 없거나 계속하…"
+    },
+    {
+      "id": "69",
+      "gold": "C",
+      "pred": "D",
+      "top1": {
+        "doc_id": "statute:청원경찰법:제6조",
+        "type": "statute",
+        "law": "청원경찰법",
+        "article": "제6조",
+        "relevance": 0.6538
+      },
+      "query_head": "[Question] 청원경찰법령상 국가기관에 근무하는 청원경찰의 보수는 재직기간에 해당하는 경찰공무원 보수를 감안하여 정한다. 이에 관한 예시로 옳은 것은?\n[Choices]\nA. 16년: 경장, 20년: 경장, 25년: 경사, 32년: 경사\nB. 1…"
+    },
+    {
+      "id": "76",
+      "gold": "A",
+      "pred": "D",
+      "top1": {
+        "doc_id": "statute:소방기본법:제42조",
+        "type": "statute",
+        "law": "소방기본법",
+        "article": "제42조",
+        "relevance": 0.2432
+      },
+      "query_head": "[Question] ｢소방시설공사업법｣상 소방시설업의 등록, 휴･폐업과 소방시설업자의 지위승계에 대한 내용으로 옳지 않은 것은?\n[Choices]\nA. 특정소방대상물의 소방시설공사등을 하려는 자는 업종별로 자본금, 기술인력 등 행정안전부령으로 정하는 …"
+    },
+    {
+      "id": "91",
+      "gold": "D",
+      "pred": "A",
+      "top1": {
+        "doc_id": "statute:경비업법:제19조",
+        "type": "statute",
+        "law": "경비업법",
+        "article": "제19조",
+        "relevance": 0.4091
+      },
+      "query_head": "[Question] 관할행정청 甲이 乙의 경비업 허가신청에 대해 거부처분을 한 경우, 이에 불복하는 乙이 제기할 수 있는 행정심판은?\n[Choices]\nA. 당사자심판\nB. 부작위위법확인심판\nC. 거부처분부당확인심판\nD. 의무이행심판…"
+    },
+    {
+      "id": "96",
+      "gold": "D",
+      "pred": "A",
+      "top1": {
+        "doc_id": "statute:경비업법:제17조",
+        "type": "statute",
+        "law": "경비업법",
+        "article": "제17조",
+        "relevance": 0.4348
+      },
+      "query_head": "[Question] 경비업법령상 결격사유의 조회에 관한 설명으로 옳은 것은?\n[Choices]\nA. 지방경찰청장은 직권으로 경비업자의 임원이 결격사유에 해당하는지를 확인하기 위하여 형의 실효 등에 관한 법률에 따른 범죄경력조회를 할 수 있다.\nB. 경…"
+    },
+    {
+      "id": "101",
+      "gold": "D",
+      "pred": "A",
+      "top1": {
+        "doc_id": "statute:경비업법:제4조",
+        "type": "statute",
+        "law": "경비업법",
+        "article": "제4조",
+        "relevance": 0.5122
+      },
+      "query_head": "[Question] 경비업법령상 경비업의 허가를 받고자 하는 법인이 갖추어야 하는 업무별 자본금의 기준이 옳게 짝지어진 것은?\n[Choices]\nA. 시설경비업무 - 1억원 이상\nB. 호송경비업무 - 1억원 이상\nC. 특수경비업무 - 5천만원 이상\nD…"
+    },
+    {
+      "id": "109",
+      "gold": "D",
+      "pred": "C",
+      "top1": {
+        "doc_id": "statute:경비업법:제19조",
+        "type": "statute",
+        "law": "경비업법",
+        "article": "제19조",
+        "relevance": 0.5833
+      },
+      "query_head": "[Question] 경비업법령상 경비업 허가의 필요적 취소 사유에 해당하는 경우는?\n[Choices]\nA. 정당한 사유 없이 허가를 받은 날부터 1년 이내에 경비 도급 실적이 없거나 계속하여 1년 간 휴업한 때\nB. 정당한 사유 없이 최종 도급계약 종…"
+    },
+    {
+      "id": "118",
+      "gold": "D",
+      "pred": "C",
+      "top1": {
+        "doc_id": "statute:경비업법:제19조",
+        "type": "statute",
+        "law": "경비업법",
+        "article": "제19조",
+        "relevance": 0.4783
+      },
+      "query_head": "[Question] 경비업법령상 경비업자가 경비업법 또는 동법에 의한 명령에 위반한 때 행해지는 행정처분기준에 관한 설명으로 옳지 않은 것은?\n[Choices]\nA. 허가관청은 위반행위의 정도 등을 참작하여 개별 행정처분기준을 가중 또는 경감할 수 있…"
+    }
+  ],
+  "doc_ids": [
+    "statute:경비업법:제19조",
+    "statute:경비업법:제14조",
+    "rulecard:000034",
+    "statute:소방기본법:제10조",
+    "rulecard:001261",
+    "rulecard:001780",
+    "rulecard:000180",
+    "rulecard:000766",
+    "rulecard:001116",
+    "statute:경비업법시행령:제7조의4",
+    "rulecard:000602",
+    "rulecard:001267",
+    "rulecard:000911",
+    "rulecard:001598",
+    "rulecard:000729",
+    "rulecard:000583",
+    "rulecard:000983",
+    "rulecard:001081",
+    "rulecard:001564",
+    "rulecard:001559",
+    "rulecard:000799",
+    "rulecard:001534",
+    "rulecard:000427",
+    "rulecard:001375",
+    "rulecard:000047",
+    "statute:청원경찰법:제6조",
+    "statute:소방기본법:제42조",
+    "statute:경비업법:제17조",
+    "statute:경비업법:제4조"
+  ]
+}

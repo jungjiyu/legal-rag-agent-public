@@ -1,0 +1,5808 @@
+## File Path: .gitignore
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyCharm
+.idea/
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Environment Variables (보안!)
+.env
+
+# MacOS
+.DS_Store
+
+# mypy / ruff / pytest cache
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+## File Path: Dockerfile
+# syntax=docker/dockerfile:1
+
+FROM python:3.13-slim
+
+# --- OS deps (faiss-cpu, numpy 등 기본 휠이 동작하는 범위에서 최소화) ---
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# --- uv 설치 ---
+# uv는 바이너리로 설치하는 게 가장 간단
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+ENV PATH="/root/.local/bin:${PATH}"
+
+# --- 의존성 설치(캐시 효율 위해 먼저 복사) ---
+COPY pyproject.toml ./
+# uv.lock이 있으면 같이 복사하는 게 베스트 (재현성)
+# (없어도 동작은 함)
+COPY uv.lock* ./
+
+# 시스템 파이썬에 설치(가상환경 없이) -> 런타임 단순화
+RUN uv sync --frozen --no-dev || uv sync --no-dev
+
+# --- 소스/아티팩트 복사 ---
+COPY src ./src
+COPY scripts ./scripts
+COPY artifacts ./artifacts
+
+# 서버 실행에 필요한 기타 파일들(있다면)
+COPY ruff.toml pyrightconfig.json Makefile ./
+
+# 기본 포트
+EXPOSE 8000
+
+# 환경변수: 런타임에 주입받는 형태가 안전 (OPENAI_API_KEY)
+ENV APP_NAME="legal-rag-agent" \
+    APP_VERSION="0.1.0" \
+    APP_ENV="docker"
+
+# docker run 하면 바로 서버 뜨게
+CMD ["uv", "run", "uvicorn", "src.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+
+## File Path: export_context.py
+import fnmatch
+import os
+
+
+class ProjectExporter:
+    # 결과 파일명
+    OUTPUT_FILE = "project_context.txt"
+
+    # 기본적으로 제외할 디렉토리/파일 (Python/AI 프로젝트 환경 반영)
+    DEFAULT_IGNORES = {
+        ".git",
+        ".idea",
+        ".vscode",
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "build",
+        "dist",
+        "*.egg-info",
+        "artifacts",  # 생성된 데이터/인덱스 제외
+        OUTPUT_FILE,
+        ".DS_Store",
+        "data",
+    }
+
+    # 텍스트 파일로 간주할 확장자 (현재 프로젝트 스택 반영)
+    TEXT_EXTENSIONS = {
+        "py",
+        "java",
+        "js",
+        "ts",
+        "html",
+        "css",
+        "json",
+        "yaml",
+        "yml",
+        "toml",
+        "xml",
+        "properties",
+        "sql",
+        "md",
+        "txt",
+        "csv",
+        "log",
+        "sh",
+        "bat",
+        "Makefile",
+        "Dockerfile",
+    }
+
+    # 확장자가 없어도 포함할 파일명
+    INCLUDE_FILES = {"Makefile", "Dockerfile", "Procfile", ".env.example", ".gitignore"}
+
+    def __init__(self, root_dir="."):
+        self.root_dir = os.path.abspath(root_dir)
+        self.gitignore_patterns = self._load_gitignore()
+
+    def _load_gitignore(self):
+        """.gitignore 파일을 읽어 패턴 리스트를 반환합니다."""
+        patterns = []
+        gitignore_path = os.path.join(self.root_dir, ".gitignore")
+
+        if os.path.exists(gitignore_path):
+            try:
+                with open(gitignore_path, encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#"):
+                            patterns.append(line)
+                print(".gitignore 파일을 발견하여 규칙을 적용합니다.")
+            except Exception as e:
+                print(f".gitignore 읽기 실패: {e}")
+        return patterns
+
+    def _should_ignore(self, path):
+        """파일이나 디렉토리가 제외 대상인지 확인합니다."""
+        name = os.path.basename(path)
+
+        # 1. 기본 제외 목록 확인 (정확한 일치)
+        if name in self.DEFAULT_IGNORES:
+            return True
+
+        # 2. 기본 제외 목록 확인 (와일드카드 패턴)
+        for ignore in self.DEFAULT_IGNORES:
+            if fnmatch.fnmatch(name, ignore):
+                return True
+
+        # 3. .gitignore 패턴 확인 (상대 경로 기준)
+        rel_path = os.path.relpath(path, self.root_dir)
+        # 윈도우 경로(\)를 유닉스 스타일(/)로 변환
+        rel_path = rel_path.replace(os.sep, "/")
+
+        for pattern in self.gitignore_patterns:
+            # 간단한 glob 매칭 (폴더인 경우 /** 처리 등은 fnmatch가 단순화해서 처리)
+            if fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(name, pattern):
+                return True
+
+        return False
+
+    def _is_text_file(self, filename):
+        """텍스트 파일인지 확인합니다."""
+        if filename in self.INCLUDE_FILES:
+            return True
+
+        if "." not in filename:
+            return False
+
+        ext = filename.split(".")[-1].lower()
+        return ext in self.TEXT_EXTENSIONS
+
+    def export(self):
+        """프로젝트 전체 내용을 하나의 파일로 추출합니다."""
+        output_path = os.path.join(self.root_dir, self.OUTPUT_FILE)
+
+        print(f"프로젝트 추출을 시작합니다... (Target: {self.OUTPUT_FILE})")
+
+        try:
+            with open(output_path, "w", encoding="utf-8") as out_f:
+                for root, dirs, files in os.walk(self.root_dir):
+                    # 제외할 디렉토리 필터링 (in-place modification for os.walk)
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if not self._should_ignore(os.path.join(root, d))
+                    ]
+
+                    for file in files:
+                        file_path = os.path.join(root, file)
+
+                        if self._should_ignore(file_path):
+                            continue
+
+                        if self._is_text_file(file):
+                            self._write_file_content(out_f, file_path)
+
+            print(f"완료! '{self.OUTPUT_FILE}' 파일이 생성되었습니다.")
+
+        except Exception as e:
+            print(f"오류 발생: {e}")
+
+    def _write_file_content(self, writer, file_path):
+        """개별 파일 내용을 씁니다."""
+        rel_path = os.path.relpath(file_path, self.root_dir)
+
+        try:
+            with open(file_path, encoding="utf-8") as f:
+                content = f.read()
+
+            writer.write(f"## File Path: {rel_path}\n")
+            writer.write(content)
+            writer.write("\n")
+
+        except UnicodeDecodeError:
+            print(f"바이너리 파일로 추정되어 건너뜀: {rel_path}")
+        except Exception as e:
+            print(f"파일 읽기 실패 ({rel_path}): {e}")
+
+
+if __name__ == "__main__":
+    exporter = ProjectExporter(".")
+    exporter.export()
+
+## File Path: Makefile
+## File Path: Makefile
+SHELL = cmd
+
+INCLUDE_EXTRA ?= 0
+EXTRA_FLAG = --no-extra
+ifeq ($(INCLUDE_EXTRA),1)
+EXTRA_FLAG =
+endif
+
+ALLOW_API ?= 0
+LIMIT ?= 0
+
+.PHONY: lint format type-check test fix check \
+        clean-statutes build-statutes build-rules build-corpus \
+        check-statutes check-corpus \
+        build-faiss build-bm25 build-indices \
+        build-phase3-safe build-all-fresh
+
+# Phase 1: 과제 요구사항 이므로 수정 금지
+lint:
+	uv run ruff check --fix --exit-non-zero-on-fix --config=ruff.toml
+
+format:
+	uv run ruff format --check --config=ruff.toml
+
+type-check:
+	uv run pyright
+
+test:
+	uv run pytest -q
+
+fix:
+	uv run ruff format --config=ruff.toml
+	uv run ruff check --fix --config=ruff.toml
+
+check: lint format type-check test
+
+
+# Phase 2: Data Generation
+clean-statutes:
+	@echo Cleaning statute artifacts...
+	if exist artifacts\statutes.jsonl del /q artifacts\statutes.jsonl
+	if exist artifacts\statutes_rejected.jsonl del /q artifacts\statutes_rejected.jsonl
+
+build-statutes: clean-statutes
+	@echo Building Statute Chunks...
+
+	@echo [1. Core 3 Laws]
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/criminal_act.txt" --law criminal_act --mode w $(EXTRA_FLAG)
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/criminal_procedure_act.txt" --law criminal_procedure_act --mode a $(EXTRA_FLAG)
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/constitution.txt" --law constitution --mode a $(EXTRA_FLAG)
+
+	@echo [2. New Acts]
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/security_services_act.txt" --law security_services_act --mode a $(EXTRA_FLAG)
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/petition_police_act.txt" --law petition_police_act --mode a $(EXTRA_FLAG)
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/fire_services_act.txt" --law fire_services_act --mode a $(EXTRA_FLAG)
+
+	@echo [3. New Decrees]
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/security_services_act_decree.txt" --law security_decree --mode a $(EXTRA_FLAG)
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/petition_police_act_decree.txt" --law petition_decree --mode a $(EXTRA_FLAG)
+	uv run python -m scripts.build.02_build_statute_chunks --infile "data/statutes/fire_services_act_decree.txt" --law fire_decree --mode a $(EXTRA_FLAG)
+
+ifeq ($(ALLOW_API),0)
+build-rules:
+	@echo [ABORT] build-rules calls OpenAI API and may overwrite artifacts.
+	@echo         Re-run with:  make build-rules ALLOW_API=1 [LIMIT=...]
+	@exit /b 1
+else
+build-rules:
+	@echo [WARNING] Building Rule Cards calls OpenAI API. This creates costs.
+	@echo Building Rule Cards (Limit: $(LIMIT))...
+	uv run python -m scripts.build.01_build_rule_cards --limit $(LIMIT)
+endif
+
+build-corpus:
+	@if not exist artifacts\statutes.jsonl ( \
+		echo [ABORT] Missing artifacts\statutes.jsonl. Run: make build-statutes & \
+		exit /b 1 \
+	)
+	@if not exist artifacts\rule_cards.jsonl ( \
+		echo [ABORT] Missing artifacts\rule_cards.jsonl. Run: make build-rules ALLOW_API=1 & \
+		exit /b 1 \
+	)
+	@echo Merging Statutes and Rule Cards into Corpus...
+	uv run python -m scripts.build.03_build_corpus --mode w
+
+check-statutes:
+	@echo Checking statute artifacts...
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check\check_statutes.ps1 -File artifacts\statutes.jsonl
+
+check-corpus:
+	@echo Checking corpus artifacts...
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check\check_corpus.ps1 -File artifacts\corpus.jsonl
+
+
+# Phase 3: Indexing
+build-faiss:
+	@if not exist artifacts\corpus.jsonl ( \
+		echo [ABORT] Missing artifacts\corpus.jsonl. Run: make build-corpus & \
+		exit /b 1 \
+	)
+	@echo Building FAISS index...
+	uv run python -m scripts.build.04_build_faiss_index --normalize
+
+build-bm25:
+	@if not exist artifacts\corpus.jsonl ( \
+		echo [ABORT] Missing artifacts\corpus.jsonl. Run: make build-corpus & \
+		exit /b 1 \
+	)
+	@echo Building BM25 index...
+	uv run python -m scripts.build.05_build_bm25_index --use_char_ngrams
+
+build-indices: build-faiss build-bm25
+
+build-phase3-safe: build-corpus build-indices
+
+# [Danger] 처음부터 다시 생성
+build-all-fresh: build-statutes build-rules build-phase3-safe
+## File Path: pyproject.toml
+[project]
+name = "legal-rag-agent"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "pydantic>=2.7",
+  "pydantic-settings>=2.3",
+  "openai>=1.40",
+  "pandas>=2.2",
+  "tqdm>=4.66",
+  "tenacity>=8.2",
+  "python-dotenv>=1.2.1",
+  "numpy>=2.0",
+  "faiss-cpu>=1.8",
+  "rank-bm25>=0.2.2",
+]
+
+[tool.uv]
+dev-dependencies = [
+  "ruff>=0.6",
+  "pyright>=1.1",
+  "pytest>=8.0",
+  "httpx>=0.27",
+]
+
+## File Path: pyrightconfig.json
+{
+  "exclude": [
+    "**/node_modules",
+    "**/__pycache__",
+    "**/.venv",
+    "**/export_context.py"
+  ],
+  "reportMissingImports": true,
+  "reportMissingTypeStubs": false,
+  "pythonVersion": "3.13",
+  "typeCheckingMode": "strict",
+  "reportUnknownMemberType": false,
+  "reportUnknownVariableType": false,
+  "reportUnknownArgumentType": false,
+  "reportMissingParameterType": false
+}
+## File Path: README.md
+
+
+
+# legal-rag-agent
+
+한국 법령(직접 수집한 statutes 텍스트) + Rule Card(train 기반) + Hybrid Retrieval(FAISS + BM25 + RRF)로 KMMLU(Law/Criminal-Law) 문제를 푸는 **Production 지향 RAG Agent**입니다.
+
+-   Python **3.13**
+    
+-   Package manager: **uv**
+    
+-   Server: **FastAPI(Uvicorn)**
+    
+-   Index: **FAISS (dense)** + **BM25 (sparse)** + **RRF fusion**
+    
+-   Inference: **Answer-only 출력(“ANSWER: A|B|C|D”)** + **negative-question(부정문) 의도 강제(FORCED_INTENT)**
+    
+-   Knowledge sources:
+    
+    -   `data/statutes/*.txt` (직접 구축한 법령 텍스트)
+        
+    -   `artifacts/rule_cards.jsonl` (train 기반 LLM 생성)
+        
+    -   `artifacts/statutes.jsonl` / `artifacts/corpus.jsonl` (빌드 산출물)
+        
+
+## Quick Start (Docker)
+
+> `docker run` 한 번에 서버가 떠야 한다는 전제에서 작성했습니다.  
+> `.env` 파일을 컨테이너에 주입해서 `OPENAI_API_KEY`를 읽도록 구성합니다.
+
+### 1) Dockerfile 추가 (프로젝트 루트)
+
+루트에 `Dockerfile`을 아래 내용으로 추가하세요.
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy
+
+WORKDIR /app
+
+# System deps (필요 최소)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install uv
+RUN pip install --no-cache-dir uv
+
+# Copy dependency manifests first for better Docker layer caching
+COPY pyproject.toml uv.lock* /app/
+
+# Install deps
+RUN uv sync --frozen || uv sync
+
+# Copy project
+COPY . /app
+
+EXPOSE 8000
+
+# Default: run API server
+CMD ["uv", "run", "uvicorn", "src.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+
+```
+
+### 2) Build
+
+```bash
+docker build -t legal-rag-agent:latest .
+
+```
+
+### 3) Run
+
+`.env`를 루트에 두고 실행(권장):
+
+```bash
+docker run --rm -p 8000:8000 --env-file .env legal-rag-agent:latest
+
+```
+
+-   API 문서(FastAPI): `http://localhost:8000/docs`
+    
+
+> 인덱스/아티팩트를 컨테이너 밖에 보존하고 싶으면(권장) 볼륨 마운트로 `artifacts`를 바깥에 연결하세요.
+
+```bash
+docker run --rm -p 8000:8000 \
+  --env-file .env \
+  -v "$(pwd)/artifacts:/app/artifacts" \
+  legal-rag-agent:latest
+
+```
+
+
+## Local Setup (uv)
+
+### 1) 설치
+
+```bash
+uv sync
+
+```
+
+### 2) 실행 예시
+
+```bash
+uv run uvicorn src.api.app:app --host 0.0.0.0 --port 8000
+
+```
+
+
+## Environment (.env / OPENAI_API_KEY)
+
+이 프로젝트는 Pydantic Settings로 `.env` 파일에서 API Key를 읽습니다.
+
+-   코드 위치: `src/core/config.py`
+    
+-   환경변수: `OPENAI_API_KEY`
+    
+
+### `.env` 예시
+
+```bash
+OPENAI_API_KEY=YOUR_KEY_HERE
+APP_NAME=legal-rag-agent
+APP_VERSION=0.1.0
+APP_ENV=local
+
+```
+
+
+## Build Pipeline
+
+### 0) Rule Card 만들기 (train 기반)
+
+> train.csv를 바탕으로 “쟁점/요건/오답패턴” 형태의 rule_card를 생성합니다.
+
+```bash
+# (예시) 프로젝트에 정의된 Makefile/스크립트에 맞춰 실행
+# make build-rule-cards
+# 또는
+# uv run python -m scripts.build_rule_cards
+
+```
+
+### 1) 지식베이스(Statutes) 구축
+
+직접 넣은 법령 텍스트는 `data/statutes/*.txt` 입니다.
+
+```bash
+make build-statutes
+
+```
+
+### 2) Phase 3 — Indexing (FAISS + BM25 + Fusion)
+
+```bash
+make build-phase3-safe
+
+```
+
+-   embedding 생성 + FAISS index 저장
+    
+-   BM25 index 저장
+    
+-   RRF fusion + doc-type boost(meta 기반)
+    
+-   retrieval smoke test (top-k 확인)
+    
+
+
+## Run Server
+
+```bash
+uv run uvicorn src.api.app:app --host 0.0.0.0 --port 8000
+
+```
+
+
+## Evaluation (Dev)
+
+### Dev 평가 실행 (추천 파라미터)
+
+-   `top_k`는 **6**
+    
+-   동시성은 **20**
+    
+-   `min_interval_s`는 **1.9** 권장(레이트리밋 완화)
+    
+
+```bash
+uv run python -m scripts.qa.eval_async --split dev --mode hybrid --top_k 6 --concurrency 20 --min_interval_s 1.9
+
+```
+
+요약 리포트:
+
+```bash
+uv run python -m scripts.qa.summarize_eval --dev data/dev.csv --pred artifacts/predictions.csv --debug artifacts/debug.ndjson --show-errors 10
+
+```
+
+추가 디버그 분석:
+
+```bash
+uv run python scripts/qa/analyze_debug.py --debug artifacts/debug.ndjson --top 20 --samples 5
+
+```
+
+
+## Latest Dev Accuracy
+
+### 실행 로그 (요약)
+
+```text
+uv run python -m scripts.qa.eval_async --split dev --mode hybrid --top_k 6 --concurrency 20 --min_interval_s 1.9
+Infer: 100%|...| 259/259 [08:13<00:00, 1.90s/it]
+Saved: artifacts\predictions.csv
+Saved: artifacts\debug.ndjson
+
+```
+
+```text
+uv run python -m scripts.qa.summarize_eval --dev data/dev.csv --pred artifacts/predictions.csv --debug artifacts/debug.ndjson --show-errors 10
+
+EVAL SUMMARY (answer-only output; no expected-law heuristic)
+- total: 259
+- accuracy: 0.540541 (140/259)
+- repair_rate: 0.000000 (0/259)
+- latency_ms: mean=833.12  p95=1516.00  max=5463.00
+- llm_parse_mode_dist: Counter({'answer_only': 259})
+- raw_normalized_dist: Counter({'False': 259})
+- wrong_breakdown:
+  - retrieval_empty: 4 (0.034)
+  - retrieval_no_key_evidence: 0 (0.000)
+  - distractor_overflow: 0 (0.000)
+  - reasoning_miss: 115 (0.966)
+  - unknown: 0 (0.000)
+- evidence_coverage (on debug-present cases):
+  - rule_card_any_rate: 0.691
+  - statute_any_rate:    0.726
+  - concept_any_rate:    0.000
+  - key_evidence_any_rate(rule_card|statute): 0.961
+
+```
+
+### 핵심 해석
+
+-   answer-only + fixed strategy + 게이트링/부스팅으로 **dev 정확도 0.540541(140/259)** 달성
+    
+-   출력 토큰을 최소화(max_tokens=16)하고 answer-only로 강제하여 **latency가 크게 감소**
+    
+-   오답의 대부분은 여전히 **reasoning_miss**이며, 나머지는 일부 **retrieval_irrelevant / context_wiped** 케이스가 존재합니다(디버그 분석으로 추적 가능)
+    
+
+----------
+
+## Project Data / Artifacts Structure
+
+### `data/` (입력/원천)
+
+```text
+data
+│  dev.csv
+│  dev_backup.csv
+│  train.csv
+│
+└─statutes
+   constitution.txt
+   criminal_act.txt
+   criminal_procedure_act.txt
+   fire_services_act.txt
+   fire_services_act_decree.txt
+   petition_police_act.txt
+   petition_police_act_decree.txt
+   security_services_act.txt
+   security_services_act_decree.txt
+
+```
+
+-   `data/statutes/*.txt` : 지식베이스 구축을 위해 직접 수집/정리한 법령 텍스트(UTF-8 텍스트)
+    
+
+### `artifacts/` (생성 산출물)
+
+```text
+artifacts
+│  corpus.jsonl
+│  corpus_rejected.jsonl
+│  debug.ndjson
+│  predictions.csv
+│  repair_report.csv
+│  rule_cards.jsonl
+│  rule_cards_rejected.jsonl
+│  statutes.jsonl
+│  statutes_rejected.jsonl
+│  triage.json
+│
+├─index
+│  bm25.pkl
+│  bm25_docs.jsonl
+│  bm25_meta.json
+│  docstore.jsonl
+│  faiss.index
+│  meta.json
+│
+└─qa
+   doc_dumps_top20.txt
+
+```
+
+-   `artifacts/index/*` : Phase 3 인덱싱 결과(FAISS + BM25 + docstore/meta)
+    
+-   `artifacts/predictions.csv` : 평가 예측 결과
+    
+-   `artifacts/debug.ndjson` : 문항별 retrieval/LLM output/게이트/부스팅/패킹/latency 포함 디버그 로그
+    
+
+
+## Notes    
+-   Docker 실행 시에도 동일하게 `--env-file .env`로 주입하는 것을 권장합니다.
+    
+-   `infer.py`는 기본 `top_k=6`, answer-only 출력, 부정문 의도 강제(FORCED_INTENT), query cleaning, dynamic boost, law anchor gate, overlap policy, budget-aware packing을 적용합니다.
+## File Path: ruff.toml
+target-version = "py313"
+
+[lint]
+select = ["E", "F", "B", "SIM", "UP", "I"]
+ignore = ["E501"]
+
+## File Path: scripts\check_answer_format.py
+﻿import collections
+import json
+import re
+
+p = "artifacts/debug.ndjson"
+ans_re = re.compile(r"^ANSWER\s*:\s*([ABCD])\s*$", re.M)
+c = collections.Counter()
+bad = []
+
+with open(p, encoding="utf-8") as f:
+    for line in f:
+        o = json.loads(line)
+        raw = o.get("llm", {}).get("raw_output", "") or ""
+        if ans_re.search(raw):
+            c["fmt_ok"] += 1
+        else:
+            c["fmt_bad"] += 1
+            if len(bad) < 3:
+                bad.append(raw[:200])
+
+print(c)
+print("bad_samples:", bad)
+## File Path: scripts\qa\analyze_debug.py
+# scripts/qa/analyze_debug.py
+# Usage:
+#   uv run python scripts/qa/analyze_debug.py --debug artifacts/debug.ndjson --top 20 --samples 5
+#   uv run python scripts/qa/analyze_debug.py --debug artifacts/debug.ndjson --dev data/dev.csv --pred artifacts/predictions.csv
+#
+# Notes:
+# - dev.csv: id, question, answer(1~4), A,B,C,D,...
+# - predictions.csv: id, answer(A~D)
+# - debug.ndjson: infer_core debug with debug["id"], debug["retrieve"]["used"], ...
+#
+# Update (Overlap-based irrelevant retrieval diagnosis):
+# - question vs retrieved-doc text overlap(토큰 기반) 계산
+# - 오답 분류에 "retrieval_irrelevant" 버킷 추가:
+#     * key evidence(rule_card/statute)가 top3에 존재하지만
+#     * top1/top3 문서 텍스트가 질문 토큰과 거의 겹치지 않는(low-overlap) 경우
+# - overlap 분포(전체/오답/버킷별) 출력 + 샘플 출력
+#
+# Existing changes:
+# - expected_law(휴리스틱) 제거 유지
+# - answer_only 런에서는 evidence/quote/citation 진단 스킵(조건부)
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+# ----------------------------
+# Pattern detectors (question-level)
+# ----------------------------
+NEG_PAT = (
+    "옳지 않은",
+    "옳지않은",
+    "틀린",
+    "틀린 것은",
+    "틀린것",
+    "아닌 것",
+    "아닌것",
+    "맞지 않은",
+    "맞지않은",
+    "적절하지 않은",
+    "부적절한",
+    "잘못된",
+    "옳은 것은 아닌",
+)
+
+PAIR_PAT = (
+    "옳게 짝지어진",
+    "옳게짝지어진",
+    "올바르게 짝지어진",
+    "짝지어진",
+    "바르게 짝지어진",
+    "각각 옳게",
+    "올바르게 연결",
+    "알맞게 짝지은",
+)
+
+LOOKUP_KWS = (
+    "법령상",
+    "규정",
+    "요건",
+    "사유",
+    "절차",
+    "기간",
+    "기한",
+    "기준",
+    "등록",
+    "허가",
+    "취소",
+    "정지",
+    "결격",
+    "금액",
+    "과태료",
+    "벌금",
+    "징역",
+    "구류",
+    "과료",
+    "추징",
+    "몰수",
+    "열거",
+    "각 호",
+    "다음 각",
+    "필요적",
+    "임의적",
+)
+
+NUM_RE = re.compile(r"\d+\s*(년|월|일|시간|분|초|원|조|항|호|회|명|개|퍼센트|%)")
+ENUM_RE = re.compile(r"(?:가|나|다|라|마)\s*[\)\.]|①|②|③|④|⑤|⑥|⑦|⑧|⑨|⑩")
+
+
+def norm(s: str) -> str:
+    return (s or "").strip()
+
+
+def detect_patterns(question: str) -> list[str]:
+    q = norm(question)
+    out: list[str] = []
+    if any(p in q for p in NEG_PAT):
+        out.append("negative_q")
+    if any(p in q for p in PAIR_PAT):
+        out.append("pairing")
+    if any(k in q for k in LOOKUP_KWS):
+        out.append("lookup_kw")
+    if NUM_RE.search(q):
+        out.append("has_number_unit")
+    if ENUM_RE.search(q):
+        out.append("has_enumeration")
+    if "해당하는" in q:
+        out.append("has_해당하는")
+    if "필요적" in q or "임의적" in q:
+        out.append("necessary_vs_discretionary")
+    return out or ["(none)"]
+
+
+# ----------------------------
+# Robust getters / normalization
+# ----------------------------
+def safe_get(d: Any, path: list[str], default: Any = None) -> Any:
+    cur = d
+    for k in path:
+        if not isinstance(cur, dict) or k not in cur:
+            return default
+        cur = cur[k]
+    return cur
+
+
+_ABCD = {"A", "B", "C", "D"}
+_NUM_TO_ABCD = {"1": "A", "2": "B", "3": "C", "4": "D", 1: "A", 2: "B", 3: "C", 4: "D"}
+
+
+def normalize_id(v: Any) -> str:
+    if v is None:
+        return ""
+    s = str(v).strip()
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    return s
+
+
+def normalize_choice(v: Any) -> str | None:
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    s_up = s.upper()
+    if s_up in _ABCD:
+        return s_up
+    if s in _NUM_TO_ABCD:
+        return _NUM_TO_ABCD[s]  # type: ignore[index]
+    if re.fullmatch(r"[1-4]", s):
+        return _NUM_TO_ABCD[s]  # type: ignore[index]
+    if re.fullmatch(r"[0-3]", s):
+        return {"0": "A", "1": "B", "2": "C", "3": "D"}[s]
+    return None
+
+
+def top3_law_type(d: dict[str, Any]) -> tuple[list[str], list[str]]:
+    used = safe_get(d, ["retrieve", "used"], []) or []
+    top3 = used[:3] if isinstance(used, list) else []
+    laws: list[str] = []
+    types: list[str] = []
+    for u in top3:
+        if isinstance(u, dict):
+            laws.append(str(u.get("law") or ""))
+            types.append(str(u.get("type") or ""))
+    return laws, types
+
+
+# ----------------------------
+# CSV loaders
+# ----------------------------
+def read_csv_rows(path: Path) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    with path.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            if r:
+                rows.append({k: (v if v is not None else "") for k, v in r.items()})
+    return rows
+
+
+def pick_id_field(rows: list[dict[str, str]]) -> str:
+    if not rows:
+        return "id"
+    keys = list(rows[0].keys())
+    if "id" in keys:
+        return "id"
+    best = ("id", -1)
+    for k in keys:
+        vals = [normalize_id(r.get(k, "")) for r in rows]
+        uniq = len(set(v for v in vals if v != ""))
+        numish = sum(1 for v in vals if re.fullmatch(r"\d+", v))
+        score = uniq + numish
+        if score > best[1]:
+            best = (k, score)
+    return best[0]
+
+
+def pick_gold_field(rows: list[dict[str, str]]) -> str:
+    if not rows:
+        return "answer"
+    keys = list(rows[0].keys())
+    if "answer" in keys:
+        return "answer"
+    best = ("answer", -1.0)
+    for k in keys:
+        vals = [normalize_choice(r.get(k, "")) for r in rows]
+        ok = sum(1 for v in vals if v in _ABCD)
+        ratio = ok / max(1, len(vals))
+        if ratio > best[1]:
+            best = (k, ratio)
+    return best[0]
+
+
+def load_dev_gold(
+    dev_path: Path, *, id_field: str | None, gold_field: str | None
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    rows = read_csv_rows(dev_path)
+    if not rows:
+        return {}, {}, []
+
+    sel_id = id_field or pick_id_field(rows)
+    sel_gold = gold_field or pick_gold_field(rows)
+
+    gold_map: dict[str, str] = {}
+    q_map: dict[str, str] = {}
+    missing: list[str] = []
+
+    for r in rows:
+        rid = normalize_id(r.get(sel_id, ""))
+        if not rid:
+            continue
+        g = normalize_choice(r.get(sel_gold, ""))
+        if g is None:
+            missing.append(rid)
+            continue
+        gold_map[rid] = g
+        q_map[rid] = norm(r.get("question", "") or r.get("Question", "") or "")
+
+    return gold_map, q_map, missing
+
+
+def load_predictions(pred_path: Path, *, id_field: str = "id", pred_field: str = "answer") -> dict[str, str]:
+    rows = read_csv_rows(pred_path)
+    pred_map: dict[str, str] = {}
+    for r in rows:
+        rid = normalize_id(r.get(id_field, ""))
+        if not rid:
+            continue
+        p = normalize_choice(r.get(pred_field, ""))
+        if p is None:
+            continue
+        pred_map[rid] = p
+    return pred_map
+
+
+# ----------------------------
+# Overlap (token-based relevance) utilities
+# ----------------------------
+_WS = re.compile(r"\s+")
+# 토큰: (1) '제12조' 같은 조문 패턴 (2) 연속 한글 (3) 영문 (4) 숫자
+_TOKEN_RE = re.compile(r"제\d+조|[가-힣]{2,}|[A-Za-z]{2,}|\d+")
+# 너무 흔해서 relevance 측정에 방해되는 단어(최소)
+_STOPWORDS = {
+    "다음",
+    "보기",
+    "설명",
+    "것은",
+    "것",
+    "중",
+    "대한",
+    "관한",
+    "관련",
+    "아닌",
+    "옳은",
+    "옳지",
+    "틀린",
+    "맞는",
+    "맞지",
+    "경우",
+    "다음의",
+    "하여",
+    "한다",
+    "있다",
+    "없다",
+    "및",
+    "또는",
+    "등",
+    "의",
+}
+
+
+def compact(s: str) -> str:
+    return _WS.sub(" ", (s or "").strip())
+
+
+def tokenize_ko_en(text: str) -> set[str]:
+    t = compact(text).lower()
+    toks = _TOKEN_RE.findall(t)
+    out: set[str] = set()
+    for x in toks:
+        x = x.strip()
+        if not x:
+            continue
+        if x in {"a", "b", "c", "d"}:  # 보기 문자 제거
+            continue
+        if x in _STOPWORDS:
+            continue
+        out.add(x)
+    return out
+
+
+def overlap_scores(question: str, doc_text: str) -> tuple[float, float, int, int]:
+    """
+    Returns: (recall_q, jaccard, |Q|, |D|)
+      - recall_q = |Q ∩ D| / |Q|
+      - jaccard  = |Q ∩ D| / |Q ∪ D|
+    """
+    qt = tokenize_ko_en(question)
+    dt = tokenize_ko_en(doc_text)
+    if not qt or not dt:
+        return 0.0, 0.0, len(qt), len(dt)
+    inter = len(qt & dt)
+    union = len(qt | dt)
+    recall_q = inter / max(1, len(qt))
+    jacc = inter / max(1, union)
+    return float(recall_q), float(jacc), len(qt), len(dt)
+
+
+def percentile(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    vs = sorted(values)
+    idx = int(round((p / 100.0) * (len(vs) - 1)))
+    idx = max(0, min(idx, len(vs) - 1))
+    return float(vs[idx])
+
+
+def doc_text_from_used(u: dict[str, Any]) -> str:
+    """
+    다양한 스키마 대응:
+      - text, content, chunk, body, passage, snippet, text_head 등
+      - 없으면 title/name까지 fallback
+    """
+    for k in (
+        "text",
+        "content",
+        "chunk",
+        "body",
+        "passage",
+        "snippet",
+        "text_head",
+        "head",
+        "summary",
+    ):
+        v = u.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+    # 마지막 fallback: title류
+    for k in ("title", "name", "law", "article", "id"):
+        v = u.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+# ----------------------------
+# Wrong-reason reconstruction (NO expected-law heuristic)
+# ----------------------------
+_KEY_TYPES = {"rule_card", "statute"}
+
+
+def _has_key_evidence(used: list[dict[str, Any]], *, topn: int | None = None) -> bool:
+    span = used if topn is None else used[:topn]
+    for u in span:
+        t = str(u.get("type") or "").strip()
+        if t in _KEY_TYPES:
+            return True
+    return False
+
+
+def _max_overlap_in_topn(
+    used: list[dict[str, Any]],
+    question: str,
+    *,
+    topn: int,
+    metric: str,
+) -> tuple[float, float, float, str]:
+    """
+    Return:
+      - max_score (metric)
+      - top1_score (metric on used[0])
+      - top1_recall (for display)
+      - top1_text (head)
+    """
+    if not used:
+        return 0.0, 0.0, 0.0, ""
+
+    # top1
+    t1 = doc_text_from_used(used[0])
+    r1, j1, _qsz, _dsz = overlap_scores(question, t1)
+    top1_metric = r1 if metric == "recall" else j1
+
+    # max in topn
+    mx = 0.0
+    for u in used[:topn]:
+        txt = doc_text_from_used(u)
+        r, j, _a, _b = overlap_scores(question, txt)
+        sc = r if metric == "recall" else j
+        if sc > mx:
+            mx = sc
+
+    return float(mx), float(top1_metric), float(r1), t1
+
+
+def classify_wrong_reason(
+    debug_obj: dict[str, Any],
+    gold: str,
+    pred: str,
+    question: str,
+    *,
+    overlap_metric: str,
+    overlap_min: float,
+    overlap_min_q_tokens: int,
+) -> str | None:
+    """
+    Return:
+      - None if correct
+      - categories otherwise
+
+    Priority:
+      1) context_wiped
+      2) retrieval_empty
+      3) retrieval_no_key_evidence
+      4) distractor_overflow
+      5) retrieval_irrelevant   (NEW: low overlap even though key evidence in top3)
+      6) reasoning_miss
+      7) unknown
+    """
+    if not gold or not pred:
+        return "unknown"
+    if gold == pred:
+        return None
+
+    if bool(safe_get(debug_obj, ["retrieve", "context_wiped"], False)):
+        return "context_wiped"
+
+    used_raw = safe_get(debug_obj, ["retrieve", "used"], []) or []
+    used: list[dict[str, Any]] = [u for u in used_raw if isinstance(u, dict)]
+
+    if not used:
+        return "retrieval_empty"
+
+    if not _has_key_evidence(used, topn=None):
+        return "retrieval_no_key_evidence"
+
+    if not _has_key_evidence(used, topn=3):
+        return "distractor_overflow"
+
+    # NEW: overlap-based irrelevant retrieval bucket
+    # - key evidence exists in top3, but top docs don't share tokens with question.
+    q_toks = tokenize_ko_en(question)
+    if len(q_toks) >= overlap_min_q_tokens:
+        max3, top1_sc, _top1_recall, _t1 = _max_overlap_in_topn(
+            used, question, topn=3, metric=overlap_metric
+        )
+        # both low => treat as irrelevant
+        if max3 < overlap_min and top1_sc < overlap_min:
+            return "retrieval_irrelevant"
+
+    return "reasoning_miss"
+
+
+# ----------------------------
+# Retrieval-query diagnostics (Phase 3)
+# ----------------------------
+_NOISE_TERMS = (
+    "설명",
+    "옳지 않은",
+    "옳지않은",
+    "옳은",
+    "아닌",
+    "아닌 것",
+    "아닌것",
+    "틀린",
+    "틀린 것",
+    "틀린것",
+    "다음",
+    "것은",
+    "보기",
+)
+
+
+def get_retr_query(d: dict[str, Any]) -> str:
+    return str(safe_get(d, ["retrieve", "query"], "") or "")
+
+
+def get_question_text(d: dict[str, Any]) -> str:
+    q = d.get("question") or d.get("query") or ""
+    return str(q)
+
+
+def contains_noise_terms(text: str) -> list[str]:
+    t = compact(text)
+    hit: list[str] = []
+    for w in _NOISE_TERMS:
+        if w and w in t:
+            hit.append(w)
+    return hit
+
+
+def retr_query_differs_from_question(question: str, retr_q: str) -> bool:
+    return compact(question) != compact(retr_q)
+
+
+# ----------------------------
+# Main
+# ----------------------------
+@dataclass
+class JoinedRow:
+    rid: str
+    gold: str
+    pred: str
+    wrong_reason: str | None
+    question: str
+    debug: dict[str, Any]
+    # overlap diagnostics (top1/top3)
+    ov_top1: float = 0.0
+    ov_max3: float = 0.0
+    ov_top1_recall: float = 0.0
+    ov_q_tokens: int = 0
+    ov_doc_tokens_top1: int = 0
+    ov_top1_head: str = ""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--debug", default="artifacts/debug.ndjson")
+    ap.add_argument("--dev", default="data/dev.csv")
+    ap.add_argument("--pred", default="artifacts/predictions.csv")
+    ap.add_argument("--top", type=int, default=20, help="top-N for distributions")
+    ap.add_argument("--samples", type=int, default=5, help="samples per bucket")
+    ap.add_argument("--id_field", default=None, help="override dev id field")
+    ap.add_argument("--gold_field", default=None, help="override dev gold field")
+
+    # NEW: overlap knobs
+    ap.add_argument(
+        "--overlap_metric",
+        choices=["recall", "jaccard"],
+        default="recall",
+        help="overlap score metric (default=recall w.r.t question tokens)",
+    )
+    ap.add_argument(
+        "--overlap_min",
+        type=float,
+        default=0.08,
+        help="threshold below which we call retrieval_irrelevant (default=0.08)",
+    )
+    ap.add_argument(
+        "--overlap_min_q_tokens",
+        type=int,
+        default=6,
+        help="minimum #question tokens to apply overlap classification (default=6)",
+    )
+    args = ap.parse_args()
+
+    debug_path = Path(args.debug)
+    dev_path = Path(args.dev)
+    pred_path = Path(args.pred)
+
+    if not debug_path.exists():
+        raise SystemExit(f"debug file not found: {debug_path}")
+    if not dev_path.exists():
+        raise SystemExit(f"dev csv not found: {dev_path}")
+    if not pred_path.exists():
+        raise SystemExit(f"pred csv not found: {pred_path}")
+
+    gold_map, q_map, gold_missing_ids = load_dev_gold(dev_path, id_field=args.id_field, gold_field=args.gold_field)
+    pred_map = load_predictions(pred_path, id_field="id", pred_field="answer")
+
+    debug_map: dict[str, dict[str, Any]] = {}
+    for line in debug_path.open("r", encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            o = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        rid = normalize_id(o.get("id"))
+        if not rid:
+            continue
+        debug_map[rid] = o
+
+    debug_ids = sorted(debug_map.keys())
+    print("=" * 80)
+    print("DEV LOAD DIAGNOSTICS")
+    print(f"- dev_path: {dev_path} (exists=True)")
+    print(f"- debug_ids: {len(debug_ids)} (sample={debug_ids[:8]})")
+    if gold_missing_ids:
+        print(f"- gold_missing_in_dev: {len(gold_missing_ids)} (sample={gold_missing_ids[:8]})")
+    print(f"- gold_loaded: {len(gold_map)}")
+    print(f"- pred_loaded: {len(pred_map)}")
+    print("=" * 80)
+    print()
+
+    joined: list[JoinedRow] = []
+    missing_gold: list[str] = []
+    missing_pred: list[str] = []
+
+    for rid, dbg in debug_map.items():
+        gold = gold_map.get(rid)
+        pred = pred_map.get(rid)
+
+        if pred is None:
+            pred = normalize_choice(dbg.get("answer")) or normalize_choice(safe_get(dbg, ["llm", "parse_meta", "answer"]))
+
+        if gold is None:
+            missing_gold.append(rid)
+            continue
+        if pred is None:
+            missing_pred.append(rid)
+            continue
+
+        q = q_map.get(rid) or norm(dbg.get("question") or dbg.get("query") or "")
+
+        # overlap precompute
+        used_raw = safe_get(dbg, ["retrieve", "used"], []) or []
+        used: list[dict[str, Any]] = [u for u in used_raw if isinstance(u, dict)]
+        ov_max3, ov_top1_metric, ov_top1_recall, t1 = _max_overlap_in_topn(
+            used, q, topn=3, metric=args.overlap_metric
+        )
+        qtoks = tokenize_ko_en(q)
+        dtoks = tokenize_ko_en(t1) if t1 else set()
+
+        wr = classify_wrong_reason(
+            dbg,
+            gold,
+            pred,
+            q,
+            overlap_metric=args.overlap_metric,
+            overlap_min=float(args.overlap_min),
+            overlap_min_q_tokens=int(args.overlap_min_q_tokens),
+        )
+
+        joined.append(
+            JoinedRow(
+                rid=rid,
+                gold=gold,
+                pred=pred,
+                wrong_reason=wr,
+                question=q,
+                debug=dbg,
+                ov_top1=float(ov_top1_metric),
+                ov_max3=float(ov_max3),
+                ov_top1_recall=float(ov_top1_recall),
+                ov_q_tokens=len(qtoks),
+                ov_doc_tokens_top1=len(dtoks),
+                ov_top1_head=compact(t1)[:240],
+            )
+        )
+
+    total = len(debug_map)
+    joined_n = len(joined)
+    correct = sum(1 for r in joined if r.wrong_reason is None)
+    wrong = joined_n - correct
+    acc = correct / max(1, joined_n)
+
+    context_wiped_cnt = sum(1 for r in joined if bool(safe_get(r.debug, ["retrieve", "context_wiped"], False)))
+    repair_used_cnt = sum(1 for r in joined if bool(safe_get(r.debug, ["llm", "repair_used"], False)))
+
+    print("=" * 80)
+    print(f"DEBUG ANALYSIS: {debug_path}")
+    print(f"- total debug lines: {total}")
+    print(f"- joined(gold+pred): {joined_n}")
+    print(
+        f"- missing_gold(debug-level): {len(missing_gold)} ({len(missing_gold) / max(1, total):.3f}) "
+        f"sample={missing_gold[:8]}"
+    )
+    print(
+        f"- missing_pred(debug-level): {len(missing_pred)} ({len(missing_pred) / max(1, total):.3f}) "
+        f"sample={missing_pred[:8]}"
+    )
+    print(f"- accuracy: {acc:.6f} ({correct}/{joined_n})")
+    print(f"- wrong_total: {wrong} ({wrong / max(1, joined_n):.3f})")
+    print(f"- repair_used(debug field): {repair_used_cnt} ({repair_used_cnt / max(1, joined_n):.3f})")
+    print(f"- context_wiped(debug field): {context_wiped_cnt} ({context_wiped_cnt / max(1, joined_n):.3f})")
+    if context_wiped_cnt > 0:
+        wiped_ids = [r.rid for r in joined if bool(safe_get(r.debug, ["retrieve", "context_wiped"], False))]
+        print(f"  ! context_wiped sample ids: {wiped_ids[:10]}")
+    print("=" * 80)
+
+    if joined_n == 0:
+        print("\n[!] joined=0 이라서 오답/정확도 분석이 불가능합니다.")
+        return
+
+    # ---- wrong reason distribution
+    reason_cnt: Counter[str] = Counter()
+    reason_examples = defaultdict(list)
+    for r in joined:
+        if r.wrong_reason is None:
+            continue
+        reason = r.wrong_reason
+        reason_cnt[reason] += 1
+        if len(reason_examples[reason]) < args.samples:
+            reason_examples[reason].append(r)
+
+    print("\n[0] Wrong reason distribution (no expected-law heuristic + overlap bucket)")
+    for reason, c in reason_cnt.most_common(args.top):
+        print(f"- {reason:24s} : {c:4d} ({c / max(1, wrong):.3f})")
+
+    print("\n[0b] Wrong reason examples (samples)")
+    for reason, _c in reason_cnt.most_common(min(args.top, 10)):
+        exs = reason_examples.get(reason, [])
+        if not exs:
+            continue
+        print(f"\n  - reason: {reason} (showing {len(exs)})")
+        for rr in exs:
+            laws, types = top3_law_type(rr.debug)
+            print(
+                f"    id={rr.rid} gold={rr.gold} pred={rr.pred} "
+                f"| ov_top1={rr.ov_top1:.3f} ov_max3={rr.ov_max3:.3f} qtok={rr.ov_q_tokens} "
+                f"| q={rr.question[:120]}"
+            )
+            if laws or types:
+                print(f"      top3_law={laws} top3_type={types}")
+            if rr.ov_top1_head:
+                print(f"      top1_head={rr.ov_top1_head}")
+
+    # ---- Overlap distribution
+    print("\n[OV] Overlap diagnostics (token-based)")
+    print(
+        f"- metric={args.overlap_metric}  overlap_min={args.overlap_min:.3f}  "
+        f"min_q_tokens={args.overlap_min_q_tokens}"
+    )
+
+    ov_all = [r.ov_top1 for r in joined]
+    ov_wrong = [r.ov_top1 for r in joined if r.wrong_reason is not None]
+    ov_irrel = [r.ov_top1 for r in joined if r.wrong_reason == "retrieval_irrelevant"]
+
+    def _summ(name: str, xs: list[float]) -> None:
+        if not xs:
+            print(f"- {name}: (empty)")
+            return
+        p50 = percentile(xs, 50)
+        p90 = percentile(xs, 90)
+        p95 = percentile(xs, 95)
+        mean = sum(xs) / max(1, len(xs))
+        print(f"- {name}: n={len(xs)} mean={mean:.3f} p50={p50:.3f} p90={p90:.3f} p95={p95:.3f} min={min(xs):.3f} max={max(xs):.3f}")
+
+    _summ("top1_overlap_all", ov_all)
+    _summ("top1_overlap_wrong", ov_wrong)
+    _summ("top1_overlap_retrieval_irrelevant", ov_irrel)
+
+    low_overlap_cnt = sum(
+        1
+        for r in joined
+        if (r.ov_q_tokens >= args.overlap_min_q_tokens)
+        and (r.ov_top1 < args.overlap_min)
+        and (r.ov_max3 < args.overlap_min)
+    )
+    print(
+        f"- low_overlap_cases(qtok>=min & top1<min & max3<min): {low_overlap_cnt}/{joined_n} ({low_overlap_cnt / max(1, joined_n):.3f})"
+    )
+
+    # ---- LLM parse diagnostics (answer-only friendly)
+    mode_cnt = Counter()
+    raw_norm_cnt = Counter()
+    pm_present = 0
+    for r in joined:
+        pm = safe_get(r.debug, ["llm", "parse_meta"], None)
+        if isinstance(pm, dict):
+            pm_present += 1
+            mode_cnt[str(pm.get("mode"))] += 1
+            raw_norm_cnt[str(pm.get("raw_normalized"))] += 1
+        else:
+            mode_cnt["(no_parse_meta)"] += 1
+
+    print("\n[LLM] parse_meta diagnostics")
+    print(f"- parse_meta_present: {pm_present}/{joined_n}")
+    print(f"- mode_dist: {mode_cnt}")
+    print(f"- raw_normalized_dist: {raw_norm_cnt}")
+
+    # ---- Evidence/Citation diagnostics (ONLY if present / legacy runs)
+    ev_like_present = False
+    for r in joined:
+        pm = safe_get(r.debug, ["llm", "parse_meta"], None)
+        if isinstance(pm, dict):
+            if pm.get("evidence", None) is not None or pm.get("citation_valid", None) is not None:
+                ev_like_present = True
+                break
+
+    if ev_like_present:
+        ev_cnt = Counter()
+        cit_ok = Counter()
+        cit_reason = Counter()
+        ev_oob = 0
+        ev_present = 0
+        cit_present = 0
+
+        for r in joined:
+            pm = safe_get(r.debug, ["llm", "parse_meta"], {}) or {}
+            if isinstance(pm, dict):
+                ev = pm.get("evidence", None)
+                ev_cnt[str(ev)] += 1
+                if ev is not None:
+                    ev_present += 1
+
+                ok = pm.get("citation_valid", None)
+                cit_ok[str(ok)] += 1
+                if ok is not None:
+                    cit_present += 1
+
+                rsn = pm.get("citation_reason", None)
+                cit_reason[str(rsn)] += 1
+
+                used = safe_get(r.debug, ["retrieve", "used"], []) or []
+                used_n = len(used) if isinstance(used, list) else 0
+                if isinstance(ev, int) and ev > 0 and used_n > 0 and ev > used_n:
+                    ev_oob += 1
+            else:
+                ev_cnt["None"] += 1
+                cit_ok["None"] += 1
+                cit_reason["None"] += 1
+
+        print("\n[EV] Evidence/Citation diagnostics (legacy runs)")
+        print(f"- evidence_present: {ev_present}/{joined_n}")
+        print(f"- citation_valid_present: {cit_present}/{joined_n}")
+        print(f"- evidence_dist: {ev_cnt}")
+        print(f"- citation_valid_dist: {cit_ok}")
+        print("- citation_reason_top:")
+        for k, c in cit_reason.most_common(10):
+            print(f"  - {k}: {c}")
+        print(f"- ev_out_of_bounds(vs used_n): {ev_oob}")
+    else:
+        print("\n[EV] Evidence/Citation diagnostics: skipped (answer-only run or no evidence fields)")
+
+    # ---- pattern-level counts + pattern x reason
+    pat_total: Counter[str] = Counter()
+    pat_wrong: Counter[str] = Counter()
+    pat_reason_cnt: Counter[tuple[str, str]] = Counter()
+    pat_reason_examples = defaultdict(list)
+
+    for r in joined:
+        pats = detect_patterns(r.question)
+        for p in pats:
+            pat_total[p] += 1
+            if r.wrong_reason is not None:
+                pat_wrong[p] += 1
+                pat_reason_cnt[(p, r.wrong_reason)] += 1
+                key = (p, r.wrong_reason)
+                if len(pat_reason_examples[key]) < args.samples:
+                    pat_reason_examples[key].append(r)
+
+    print("\n[1] Pattern-level accuracy")
+    rows: list[tuple[str, int, int, float]] = []
+    for pat, tot in pat_total.items():
+        w = pat_wrong.get(pat, 0)
+        rows.append((pat, tot, w, (tot - w) / max(1, tot)))
+
+    rows.sort(key=lambda x: (-x[1], x[0]))
+    for pat, tot, w, a in rows[: args.top]:
+        print(f"- {pat:24s} : total={tot:4d} wrong={w:4d} acc={a:.3f}")
+
+    print("\n[2] Top pattern x reason combos")
+    for (pat, reason), c in pat_reason_cnt.most_common(args.top):
+        print(f"- {pat:24s} x {reason:20s} : {c:4d}")
+
+    print("\n[2b] Pattern x reason examples (samples)")
+    for (pat, reason), _c in pat_reason_cnt.most_common(min(args.top, 12)):
+        exs = pat_reason_examples.get((pat, reason), [])
+        if not exs:
+            continue
+        print(f"\n  - {pat} x {reason} (showing {len(exs)})")
+        for rr in exs:
+            laws, types = top3_law_type(rr.debug)
+            print(
+                f"    id={rr.rid} gold={rr.gold} pred={rr.pred} "
+                f"| ov_top1={rr.ov_top1:.3f} ov_max3={rr.ov_max3:.3f} qtok={rr.ov_q_tokens} "
+                f"| q={rr.question[:140]}"
+            )
+            print(f"      top3_law={laws} top3_type={types}")
+            if rr.ov_top1_head:
+                print(f"      top1_head={rr.ov_top1_head}")
+
+    # ---- Phase 3: retrieval query policy diagnostics
+    print("\n[3] Retrieval query diagnostics (Phase 3)")
+    diff_cnt = 0
+    noise_cnt = 0
+    noise_term_cnt: Counter[str] = Counter()
+    noise_examples: list[tuple[str, str, str]] = []
+
+    rel_enabled_cnt = 0
+    rel_disabled_cnt = 0
+
+    for r in joined:
+        dq = get_retr_query(r.debug)
+        qq = get_question_text(r.debug)
+
+        if retr_query_differs_from_question(qq, dq):
+            diff_cnt += 1
+
+        rf = safe_get(r.debug, ["retrieve", "relevance_filter"], None)
+        if isinstance(rf, dict):
+            if bool(rf.get("enabled", False)):
+                rel_enabled_cnt += 1
+            else:
+                rel_disabled_cnt += 1
+
+        hits = contains_noise_terms(dq)
+        if hits:
+            noise_cnt += 1
+            for h in hits:
+                noise_term_cnt[h] += 1
+            if len(noise_examples) < args.samples:
+                noise_examples.append((r.rid, dq[:220], ", ".join(hits)))
+
+    print(f"- joined_n: {joined_n}")
+    print(f"- retr_query_diff_rate(vs question_text): {diff_cnt}/{joined_n} ({diff_cnt / max(1, joined_n):.3f})")
+    print(f"- retr_query_contains_noise_terms: {noise_cnt}/{joined_n} ({noise_cnt / max(1, joined_n):.3f})")
+    if rel_enabled_cnt + rel_disabled_cnt > 0:
+        print(f"- relevance_filter_enabled(debug): {rel_enabled_cnt} | disabled: {rel_disabled_cnt}")
+
+    if noise_term_cnt:
+        print("  top noise terms in retr_query:")
+        for term, c in noise_term_cnt.most_common(min(args.top, 10)):
+            print(f"  - {term:14s} : {c}")
+
+    if noise_examples:
+        print("\n  noise examples (retr_query still contains instruction-like terms):")
+        for rid, rq, hits in noise_examples:
+            print(f"  - id={rid} hits=[{hits}] retr_query={rq}")
+
+    print("\nDone.")
+
+
+if __name__ == "__main__":
+    main()
+
+## File Path: scripts\qa\dump_doc_dumps_all.py
+# scripts/qa/dump_doc_dumps_all.py
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+
+def _ensure_dir(p: Path) -> None:
+    p.mkdir(parents=True, exist_ok=True)
+
+
+def _read_lines(path: Path) -> list[str]:
+    out: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            out.append(s)
+    return out
+
+
+def _safe_str(x: Any) -> str:
+    if x is None:
+        return ""
+    if isinstance(x, (str, int, float, bool)):
+        return str(x)
+    return json.dumps(x, ensure_ascii=False)
+
+
+def _pick_doc_id(o: dict[str, Any]) -> str | None:
+    did = o.get("doc_id")
+    if isinstance(did, str) and did.strip():
+        return did.strip()
+    return None
+
+
+def _format_doc_block(o: dict[str, Any], *, max_chars: int | None) -> str:
+    doc_id = _safe_str(o.get("doc_id"))
+    doc_type = _safe_str(o.get("type"))
+    law = _safe_str(o.get("law"))
+    article = _safe_str(o.get("article"))
+    source = _safe_str(o.get("source"))
+    tags = o.get("tags")
+    if not isinstance(tags, list):
+        tags = []
+    tags_s = ", ".join(_safe_str(t) for t in tags if _safe_str(t))
+
+    text = _safe_str(o.get("text") or "")
+    if max_chars is not None and max_chars > 0 and len(text) > max_chars:
+        text = text[:max_chars].rstrip() + "\n... [TRUNCATED]\n"
+
+    lines: list[str] = []
+    lines.append("=" * 100)
+    lines.append(f"doc_id: {doc_id}")
+    lines.append(f"type:   {doc_type}")
+    if law:
+        lines.append(f"law:    {law}")
+    if article:
+        lines.append(f"article:{article}")
+    if source:
+        lines.append(f"source: {source}")
+    if tags_s:
+        lines.append(f"tags:   {tags_s}")
+    lines.append("-" * 100)
+    lines.append(text)
+    lines.append("")  # trailing newline
+    return "\n".join(lines)
+
+
+def _top_doc_ids_from_triage(triage: dict[str, Any], *, top: int) -> list[str]:
+    """
+    triage.json 구조(네 dump_triage.py 기준):
+      triage["wrong_sample"][i]["used_top6"][j]["doc_id"]
+    """
+    counter: Counter[str] = Counter()
+    wrong_sample = triage.get("wrong_sample")
+    if not isinstance(wrong_sample, list):
+        return []
+
+    for ex in wrong_sample:
+        if not isinstance(ex, dict):
+            continue
+        used_top6 = ex.get("used_top6")
+        if not isinstance(used_top6, list) or not used_top6:
+            continue
+        # top1만 카운트 (원하면 전체 used_top6로 바꿔도 됨)
+        top1 = used_top6[0]
+        if not isinstance(top1, dict):
+            continue
+        did = top1.get("doc_id")
+        if isinstance(did, str) and did.strip():
+            counter[did.strip()] += 1
+
+    return [doc_id for (doc_id, _) in counter.most_common(max(1, top))]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Dump docstore.jsonl into a single doc_dumps_all.txt (optionally subset by ids/triage)."
+    )
+    ap.add_argument(
+        "--docstore",
+        type=Path,
+        default=Path("artifacts/index/docstore.jsonl"),
+        help="Path to artifacts/index/docstore.jsonl",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=Path("artifacts/qa/doc_dumps_all.txt"),
+        help="Output text file path",
+    )
+    ap.add_argument(
+        "--ids",
+        type=Path,
+        default=None,
+        help="Optional text file with doc_ids (one per line). If provided, only those docs are dumped.",
+    )
+    ap.add_argument(
+        "--triage",
+        type=Path,
+        default=None,
+        help="Optional artifacts/triage.json. If provided (and --ids not set), dumps top-N doc_ids from triage.",
+    )
+    ap.add_argument(
+        "--top",
+        type=int,
+        default=20,
+        help="Top-N doc_ids to dump when --triage is used (default: 20). Ignored if --ids is set.",
+    )
+    ap.add_argument(
+        "--max_chars",
+        type=int,
+        default=0,
+        help="Max chars per doc text (0 = no truncation).",
+    )
+
+    args = ap.parse_args()
+
+    if not args.docstore.exists():
+        raise FileNotFoundError(f"docstore not found: {args.docstore}")
+
+    max_chars: int | None = None
+    if int(args.max_chars) > 0:
+        max_chars = int(args.max_chars)
+
+    target_ids: set[str] | None = None
+    missing_ids: set[str] = set()
+
+    if args.ids is not None:
+        if not args.ids.exists():
+            raise FileNotFoundError(f"ids file not found: {args.ids}")
+        ids_list = _read_lines(args.ids)
+        target_ids = set(ids_list)
+        missing_ids = set(ids_list)
+
+    elif args.triage is not None:
+        if not args.triage.exists():
+            raise FileNotFoundError(f"triage json not found: {args.triage}")
+        triage = json.loads(args.triage.read_text(encoding="utf-8"))
+        ids_list = _top_doc_ids_from_triage(triage, top=int(args.top))
+        target_ids = set(ids_list)
+        missing_ids = set(ids_list)
+
+    _ensure_dir(args.out.parent)
+    tmp = args.out.with_suffix(args.out.suffix + ".tmp")
+
+    written = 0
+    seen = 0
+
+    with args.docstore.open("r", encoding="utf-8") as f, tmp.open(
+        "w", encoding="utf-8", newline="\n"
+    ) as out:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                o = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(o, dict):
+                continue
+
+            did = _pick_doc_id(o)
+            # docstore 첫 줄에 normalized 같은 메타 레코드가 있을 수 있음 -> doc_id 없으면 스킵
+            if did is None:
+                continue
+
+            seen += 1
+            if target_ids is not None and did not in target_ids:
+                continue
+
+            out.write(_format_doc_block(o, max_chars=max_chars))
+            written += 1
+            if did in missing_ids:
+                missing_ids.discard(did)
+
+    # atomic replace
+    tmp.replace(args.out)
+
+    print("=" * 80)
+    print("DUMP DONE")
+    print(f"- docstore: {args.docstore}")
+    print(f"- out:      {args.out}")
+    print(f"- docs_seen:    {seen}")
+    print(f"- docs_written: {written}")
+
+    if target_ids is not None:
+        print(f"- target_ids:   {len(target_ids)}")
+        if missing_ids:
+            # 너무 길어지지 않게 일부만 출력
+            sample = sorted(list(missing_ids))[:20]
+            print(f"- missing_ids:  {len(missing_ids)} (sample: {sample})")
+        else:
+            print("- missing_ids:  0")
+
+    print("=" * 80)
+
+
+if __name__ == "__main__":
+    main()
+
+## File Path: scripts\qa\dump_triage.py
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+
+# ---- helpers (summarize_eval와 호환) ----
+def _normalize_id(x: Any) -> str | None:
+    if x is None:
+        return None
+    s = str(x).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(\.0+)?", s):
+        try:
+            return str(int(float(s)))
+        except Exception:
+            return s
+    return s
+
+
+def _pick_first_key(row: dict[str, Any], keys: list[str]) -> str | None:
+    for k in keys:
+        v = row.get(k)
+        if v not in (None, ""):
+            return str(v)
+    return None
+
+
+def _norm_choice(x: Any) -> str | None:
+    if x is None:
+        return None
+    s = str(x).strip().upper()
+    if not s:
+        return None
+    if s in {"A", "B", "C", "D"}:
+        return s
+    digit_map = {"1": "A", "2": "B", "3": "C", "4": "D"}
+    if s in digit_map:
+        return digit_map[s]
+    for ch in reversed(s):
+        if ch in {"A", "B", "C", "D"}:
+            return ch
+        if ch in digit_map:
+            return digit_map[ch]
+    return None
+
+
+# ---- text utils (Phase 3: retr_query policy) ----
+_PUNCT_RE = re.compile(r"[^\w가-힣]+", re.UNICODE)
+_WS_RE = re.compile(r"\s+")
+
+
+def _basic_norm(t: str) -> str:
+    s = (t or "").strip()
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _PUNCT_RE.sub(" ", s)
+    s = _WS_RE.sub(" ", s).strip()
+    return s
+
+
+# Phase 3: retrieval query에서 제거하기로 한 지시문성(노이즈) 표현들
+_NOISE_TERMS = (
+    "설명",
+    "옳지 않은",
+    "옳지않은",
+    "옳은",
+    "아닌",
+    "아닌 것",
+    "아닌것",
+    "틀린",
+    "틀린 것",
+    "틀린것",
+    "다음",
+    "것은",
+    "보기",
+)
+
+
+def _noise_hits(text: str) -> list[str]:
+    t = _WS_RE.sub(" ", (text or "").strip())
+    hit: list[str] = []
+    for w in _NOISE_TERMS:
+        if w and w in t:
+            hit.append(w)
+    return hit
+
+
+def _safe_int(x: Any) -> int | None:
+    if x is None:
+        return None
+    try:
+        return int(x)
+    except Exception:
+        try:
+            s = str(x).strip()
+            if not s:
+                return None
+            return int(float(s))
+        except Exception:
+            return None
+
+
+def _boolish(x: Any) -> bool | None:
+    if x is None:
+        return None
+    if isinstance(x, bool):
+        return x
+    s = str(x).strip().lower()
+    if s in {"true", "1", "yes", "y"}:
+        return True
+    if s in {"false", "0", "no", "n"}:
+        return False
+    return None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dev", default="data/dev.csv")
+    ap.add_argument("--pred", default="artifacts/predictions.csv")
+    ap.add_argument("--debug", default="artifacts/debug.ndjson")
+    ap.add_argument("--docstore", default="artifacts/index/docstore.jsonl")
+    ap.add_argument("--out", default="artifacts/triage.json")
+    ap.add_argument("--n", type=int, default=20)
+    args = ap.parse_args()
+
+    with Path(args.dev).open("r", encoding="utf-8", newline="") as f:
+        dev = list(csv.DictReader(f))
+
+    with Path(args.pred).open("r", encoding="utf-8", newline="") as f:
+        pred = list(csv.DictReader(f))
+
+    dbg_by_id: dict[str, dict[str, Any]] = {}
+    with Path(args.debug).open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            o = json.loads(line)
+            rid = _normalize_id(o.get("id"))
+            if rid is not None:
+                dbg_by_id[rid] = o
+
+    dev_by_id: dict[str, dict[str, Any]] = {}
+    for i, r in enumerate(dev):
+        rid = _normalize_id(_pick_first_key(r, ["id", "qid", "question_id", "uid"])) or str(i)
+        dev_by_id[rid] = r
+
+    pred_by_id: dict[str, str] = {}
+    for i, r in enumerate(pred):
+        rid = _normalize_id(_pick_first_key(r, ["id", "qid", "question_id", "uid"])) or str(i)
+        pred_by_id[rid] = _norm_choice(_pick_first_key(r, ["answer", "pred", "prediction", "y_pred"])) or ""
+
+    # docstore map (optional)
+    doc_text: dict[str, str] = {}
+    if Path(args.docstore).exists():
+        with Path(args.docstore).open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                o = json.loads(line)
+                did = str(o.get("doc_id", ""))
+                if did:
+                    doc_text[did] = str(o.get("text") or "")
+
+    wrong: list[dict[str, Any]] = []
+    type_top1 = Counter()
+    law_top1 = Counter()
+
+    # Phase 3 diagnostics
+    rel_filter_present = 0
+    rel_filter_enabled = 0
+    rel_filter_disabled = 0
+
+    noise_q_present = 0
+    noise_q_term_cnt = Counter()
+
+    # Phase 4 diagnostics (capacity policy: full text then drop tail)
+    pack_policy_present = 0
+    pack_policy_cnt = Counter()
+    max_ctx_seen = Counter()
+    packed_len_seen = Counter()
+
+    full_text_true = 0
+    full_text_false = 0
+    truncated_first_true = 0
+    truncated_first_false = 0
+
+    # tail-drop signal: used 개수가 top_k보다 적은 경우(대개 context budget 때문에 중단)
+    tail_drop_cases_wrong = 0
+    tail_drop_amount = Counter()
+
+    # 포함 텍스트 길이 통계(used items)
+    included_chars_total = 0
+    included_items_total = 0
+
+    for rid, drow in dev_by_id.items():
+        gold = _norm_choice(_pick_first_key(drow, ["answer", "label", "gold", "y", "target"]))
+        if gold is None:
+            continue
+        pr = pred_by_id.get(rid)
+        if not pr:
+            continue
+        if pr == gold:
+            continue
+
+        dbg = dbg_by_id.get(rid, {})
+        rnode = dbg.get("retrieve", {}) if isinstance(dbg.get("retrieve", {}), dict) else {}
+        used = rnode.get("used", [])
+        top1 = used[0] if isinstance(used, list) and used else {}
+        type_top1[str(top1.get("type") or "None")] += 1
+        law_top1[str(top1.get("law") or "None")] += 1
+
+        q_full = str(dbg.get("query") or "")[:4000]
+        retr_q = str(rnode.get("query") or "")
+
+        # ---- Phase 3: relevance_filter(임계치) 제거 추적 ----
+        rf = rnode.get("relevance_filter")
+        if isinstance(rf, dict):
+            rel_filter_present += 1
+            if bool(rf.get("enabled", False)):
+                rel_filter_enabled += 1
+            else:
+                rel_filter_disabled += 1
+
+        # ---- Phase 3: retr_query 노이즈(설명/옳지 않은/다음...) 잔존 추적 ----
+        hits_noise = _noise_hits(retr_q)
+        if hits_noise:
+            noise_q_present += 1
+            for h in hits_noise:
+                noise_q_term_cnt[h] += 1
+
+        # ---- Phase 4: pack 정책(전문 + tail drop) 추적 ----
+        pack_policy = rnode.get("pack_policy")
+        if isinstance(pack_policy, str) and pack_policy.strip():
+            pack_policy_present += 1
+            pack_policy_cnt[pack_policy.strip()] += 1
+
+        max_ctx = _safe_int(rnode.get("max_context_chars"))
+        packed_len = _safe_int(rnode.get("packed_context_chars"))
+        if max_ctx is not None:
+            max_ctx_seen[str(max_ctx)] += 1
+        if packed_len is not None:
+            # 길이가 너무 다양하면 bucket으로
+            bucket = f"{(packed_len // 500) * 500}~{((packed_len // 500) * 500) + 499}"
+            packed_len_seen[bucket] += 1
+
+        top_k = _safe_int(rnode.get("top_k"))
+        if top_k is not None and isinstance(used, list):
+            if len(used) < top_k:
+                tail_drop_cases_wrong += 1
+                tail_drop_amount[str(top_k - len(used))] += 1
+
+        used_out = []
+        for u in used[:6] if isinstance(used, list) else []:
+            did = str(u.get("doc_id") or "")
+            full = doc_text.get(did, "")
+            excerpt = (full[:2000] if full else "")
+
+            full_included = _boolish(u.get("full_text_included"))
+            trunc_first = _boolish(u.get("truncated_first_doc"))
+
+            if full_included is True:
+                full_text_true += 1
+            elif full_included is False:
+                full_text_false += 1
+
+            if trunc_first is True:
+                truncated_first_true += 1
+            elif trunc_first is False:
+                truncated_first_false += 1
+
+            inc_len = _safe_int(u.get("included_text_len"))
+            if inc_len is None:
+                # 호환 fallback: char_budget를 "실제 포함된 본문 길이"로 사용(Phase 4 infer.py에서 그렇게 기록)
+                inc_len = _safe_int(u.get("char_budget"))
+            if inc_len is not None:
+                included_chars_total += int(inc_len)
+                included_items_total += 1
+
+            used_out.append(
+                {
+                    "rank": u.get("rank"),
+                    "orig_rank": u.get("orig_rank"),
+                    "doc_id": did,
+                    "type": u.get("type"),
+                    "law": u.get("law"),
+                    "article": u.get("article"),
+                    "score": u.get("score"),
+                    # Phase 3: relevance/임계치 수식 제거 → triage에서는 더 이상 재계산하지 않음
+                    "relevance": None,
+                    "text_head": u.get("text_head"),
+                    "doc_len": len(full),
+                    "doc_excerpt_2000": excerpt,
+                    # Phase 4: pack 정책 관련 필드(있으면 그대로 노출)
+                    "char_budget": u.get("char_budget"),
+                    "full_text_included": u.get("full_text_included"),
+                    "truncated_first_doc": u.get("truncated_first_doc"),
+                    "orig_text_len": u.get("orig_text_len"),
+                    "included_text_len": u.get("included_text_len"),
+                }
+            )
+
+        wrong.append(
+            {
+                "id": rid,
+                "gold": gold,
+                "pred": pr,
+                "query_full": q_full,
+                "retr_query": retr_q,
+                "retr_query_noise_hits": hits_noise,  # Phase 3: 정책 변경이 반영됐는지 확인용
+                "used_top6": used_out,
+                # Phase 4: case-level 요약
+                "pack_policy": pack_policy,
+                "max_context_chars": max_ctx,
+                "packed_context_chars": packed_len,
+                "top_k": top_k,
+                "used_n": (len(used) if isinstance(used, list) else None),
+            }
+        )
+
+    wrong = wrong[: max(1, int(args.n))]
+
+    out = {
+        "wrong_sample": wrong,
+        "wrong_top1_type_dist": dict(type_top1),
+        "wrong_top1_law_dist": dict(law_top1),
+        "phase3_diagnostics": {
+            "relevance_filter_field_present": int(rel_filter_present),
+            "relevance_filter_enabled": int(rel_filter_enabled),
+            "relevance_filter_disabled": int(rel_filter_disabled),
+            "retr_query_noise_present_in_wrong": int(noise_q_present),
+            "retr_query_noise_term_counts_in_wrong": dict(noise_q_term_cnt),
+            "noise_terms": list(_NOISE_TERMS),
+        },
+        "phase4_diagnostics": {
+            "pack_policy_field_present_in_wrong": int(pack_policy_present),
+            "pack_policy_counts_in_wrong": dict(pack_policy_cnt),
+            "max_context_chars_seen_in_wrong": dict(max_ctx_seen),
+            "packed_context_chars_bucketed_in_wrong": dict(packed_len_seen),
+            "tail_drop_cases_in_wrong": int(tail_drop_cases_wrong),
+            "tail_drop_amount_counts_in_wrong": dict(tail_drop_amount),
+            "used_item_full_text_included_true": int(full_text_true),
+            "used_item_full_text_included_false": int(full_text_false),
+            "used_item_truncated_first_doc_true": int(truncated_first_true),
+            "used_item_truncated_first_doc_false": int(truncated_first_false),
+            "used_item_included_text_len_avg": (
+                round(included_chars_total / included_items_total, 2) if included_items_total else None
+            ),
+        },
+        "notes": {
+            "phase3": [
+                "infer.py에서 relevance/임계치 기반 필터(수식)를 제거했으므로 dump_triage에서는 relevance를 재계산하지 않고 None으로 둔다.",
+                "infer.py에서 retr_query 노이즈 토큰(설명/옳지 않은/다음...) 제거 정책이 들어갔으므로, triage에 retr_query_noise_hits로 잔존 여부를 기록한다.",
+            ],
+            "phase4": [
+                "infer.py의 pack 정책이 '전문 우선 + tail drop'으로 바뀌었으므로, triage에서 pack_policy/max_context_chars/packed_context_chars를 수집한다.",
+                "used 항목에 full_text_included/truncated_first_doc/orig_text_len/included_text_len이 있으면 그대로 덤프하고, 없으면 char_budget를 included_text_len의 fallback으로 사용한다.",
+                "tail drop 여부는 (len(used) < top_k)로 간접 추정하여 집계한다(정확한 드롭 수는 retriever 결과 전체를 함께 보지 않으면 한계가 있음).",
+            ],
+        },
+    }
+
+    Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"wrote: {args.out}")
+
+
+if __name__ == "__main__":
+    main()
+
+## File Path: scripts\qa\eval_async.py
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+from openai import OpenAI
+from tenacity import RetryError
+from tqdm import tqdm
+
+from src.core.config import settings
+from src.engine.infer import InferConfig, infer_core
+from src.retrieval.bm25_retriever import Bm25Retriever
+from src.retrieval.faiss_retriever import FaissRetriever
+from src.retrieval.hybrid_retriever import HybridRetriever
+
+
+def _ensure_dir(p: Path) -> None:
+    p.mkdir(parents=True, exist_ok=True)
+
+
+def _build_query(row: dict[str, Any]) -> str:
+    # 대소문자 허용 (question / Question)
+    q = str(row.get("question") or row.get("Question") or "").strip()
+
+    choices = []
+    # 보기 처리 (A,B,C,D 혹은 1,2,3,4)
+    for k in ["A", "B", "C", "D"]:
+        val = str(row.get(k, "") or "").strip()
+        choices.append(f"{k}. {val}")
+
+    return f"[Question] {q}\n[Choices]\n" + "\n".join(choices)
+
+
+def _retry_after_seconds(e: BaseException) -> float | None:
+    m = re.search(r"try again in ([0-9.]+)s", str(e))
+    if m:
+        try:
+            return float(m.group(1))
+        except Exception:
+            return None
+    return None
+
+
+def _unwrap_retry_error(e: BaseException) -> BaseException:
+    if isinstance(e, RetryError):
+        inner = e.last_attempt.exception()
+        return inner if inner else e
+    return e
+
+
+async def main_async() -> None:
+    parser = argparse.ArgumentParser(description="Async offline evaluation runner")
+
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--infile", default=None)
+    group.add_argument("--split", choices=["train", "dev", "test"], default=None)
+
+    parser.add_argument("--out", default="artifacts/predictions.csv")
+    parser.add_argument("--debug_out", default="artifacts/debug.ndjson")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument("--top_k", type=int, default=8)
+    parser.add_argument("--mode", default="hybrid", choices=["hybrid", "dense", "sparse"])
+    parser.add_argument("--min_interval_s", type=float, default=1.4)
+    parser.add_argument("--max_attempts", type=int, default=8)
+    args = parser.parse_args()
+
+    # 1. 파일 경로 설정
+    if args.split:
+        infile = Path(f"data/{args.split}.csv")
+    else:
+        infile = Path(args.infile or "data/test.csv")
+
+    if not infile.exists():
+        raise FileNotFoundError(f"input csv not found: {infile}")
+
+    out_path = Path(args.out)
+    debug_path = Path(args.debug_out)
+    _ensure_dir(out_path.parent)
+    _ensure_dir(debug_path.parent)
+
+    # 2. Retriever 로드
+    faiss_r = FaissRetriever(
+        index_path="artifacts/index/faiss.index",
+        docstore_path="artifacts/index/docstore.jsonl",
+        openai_api_key=settings.openai_api_key,
+        embed_model="text-embedding-3-small",
+    )
+    faiss_r.load()
+
+    bm25_r = Bm25Retriever(
+        bm25_path="artifacts/index/bm25.pkl",
+        docs_path="artifacts/index/bm25_docs.jsonl",
+        use_char_ngrams=True,
+        ngram_min=2,
+        ngram_max=3,
+    )
+    bm25_r.load()
+
+    retriever = HybridRetriever(dense=faiss_r, sparse=bm25_r)
+    llm_client = OpenAI(api_key=settings.openai_api_key)
+    cfg = InferConfig(top_k=int(args.top_k), retrieve_mode=str(args.mode))
+
+    # 3. 데이터 로드 및 ID 처리 (가장 중요한 부분)
+    df = pd.read_csv(infile)
+
+    # [Safety Logic] ID가 있으면 쓰고, 없으면 인덱스를 쓴다. (원본 파일 수정 안 함)
+    if "id" not in df.columns:
+        print(f"[Info] '{infile.name}' has no 'id' column. Using row index as id.")
+        df["id"] = df.index
+    else:
+        # ID가 섞여있을 수 있으므로 문자열로 통일
+        df["id"] = df["id"].astype(str)
+
+    # 4. 이어하기(Resume) 처리
+    done_ids: set[Any] = set()
+    if args.resume and out_path.exists() and out_path.stat().st_size > 0:
+        try:
+            prev = pd.read_csv(out_path)
+            if "id" in prev.columns:
+                done_ids = set(prev["id"].astype(str).tolist())
+        except Exception:
+            done_ids = set()
+
+    rows = df.to_dict(orient="records")
+    if done_ids:
+        rows = [r for r in rows if str(r.get("id")) not in done_ids]
+
+    if not rows:
+        print("Nothing to do. (all done)")
+        print(f"Out: {out_path}")
+        print(f"Debug: {debug_path}")
+        return
+
+    # 5. 비동기 추론 시작
+    sem = asyncio.Semaphore(max(1, int(args.concurrency)))
+    rate_lock = asyncio.Lock()
+    next_allowed = 0.0
+
+    async def _wait_slot(extra_wait: float = 0.0) -> None:
+        nonlocal next_allowed
+        async with rate_lock:
+            now = time.perf_counter()
+            wait = max(0.0, next_allowed - now, extra_wait)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            next_allowed = time.perf_counter() + float(args.min_interval_s)
+
+    write_lock = asyncio.Lock()
+    write_header = True
+    if args.resume and out_path.exists() and out_path.stat().st_size > 0:
+        write_header = False
+
+    out_f = out_path.open("a" if args.resume else "w", encoding="utf-8", newline="")
+    dbg_f = debug_path.open("a" if args.resume else "w", encoding="utf-8")
+
+    try:
+        if write_header:
+            out_f.write("id,answer\n")
+            out_f.flush()
+
+        async def run_one(row: dict[str, Any]) -> None:
+            async with sem:
+                rid = row.get("id")
+                q = _build_query(row)
+
+                attempt = 0
+                while True:
+                    attempt += 1
+                    await _wait_slot()
+                    try:
+                        # 추론 실행 (CoT 적용된 infer_core 호출)
+                        ans, debug = await asyncio.to_thread(
+                            infer_core,
+                            query=q,
+                            retriever=retriever,
+                            llm_client=llm_client,
+                            cfg=cfg,
+                        )
+                        debug["id"] = rid
+
+                        async with write_lock:
+                            out_f.write(f"{rid},{ans}\n")
+                            dbg_f.write(json.dumps(debug, ensure_ascii=False) + "\n")
+                            out_f.flush()
+                            dbg_f.flush()
+                        return
+
+                    except Exception as e:
+                        e2 = _unwrap_retry_error(e)
+                        ra = _retry_after_seconds(e2)
+
+                        if ra is None or attempt >= int(args.max_attempts):
+                            # 실패 시 로그 남기고 종료 (raise)
+                            print(f"[Error] ID {rid} failed after retries: {e}")
+                            raise
+
+                        await _wait_slot(extra_wait=float(ra) + 0.2)
+
+        tasks = [run_one(r) for r in rows]
+        for fut in tqdm(asyncio.as_completed(tasks), total=len(tasks), desc="Infer"):
+            await fut
+
+        print(f"Saved: {out_path}")
+        print(f"Saved: {debug_path}")
+
+    finally:
+        out_f.close()
+        dbg_f.close()
+
+
+def main() -> None:
+    asyncio.run(main_async())
+
+
+if __name__ == "__main__":
+    main()
+## File Path: scripts\qa\pick_docids.py
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+LOOKUP_RE = re.compile(r"(요건|기준|사유|자본금|기간|허가|등록|취소|결격|영업정지)")
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise FileNotFoundError(f"triage json not found: {path}")
+    with path.open("r", encoding="utf-8") as f:
+        obj = json.load(f)
+    if not isinstance(obj, dict):
+        raise ValueError("triage json must be a JSON object")
+    return obj
+
+
+def _as_list(x: Any) -> list[Any]:
+    return x if isinstance(x, list) else []
+
+
+def _as_dict(x: Any) -> dict[str, Any]:
+    return x if isinstance(x, dict) else {}
+
+
+def _safe_float(x: Any, default: float = 0.0) -> float:
+    try:
+        return float(x)
+    except Exception:
+        return default
+
+
+def _ensure_dir(p: Path) -> None:
+    p.mkdir(parents=True, exist_ok=True)
+
+
+def _top1_doc_id_freq(wrong_sample: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+    c: Counter[str] = Counter()
+    for ex in wrong_sample:
+        used = _as_list(ex.get("used_top6"))
+        if not used:
+            continue
+        top1 = _as_dict(used[0])
+        did = str(top1.get("doc_id") or "").strip()
+        if did:
+            c[did] += 1
+
+    out: list[dict[str, Any]] = []
+    for doc_id, cnt in c.most_common(max(1, n)):
+        out.append({"doc_id": doc_id, "count": int(cnt)})
+    return out
+
+
+def _high_relevance_wrong(
+    wrong_sample: list[dict[str, Any]],
+    n: int,
+    *,
+    min_rel: float,
+) -> list[dict[str, Any]]:
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for ex in wrong_sample:
+        used = _as_list(ex.get("used_top6"))
+        if not used:
+            continue
+        top1 = _as_dict(used[0])
+        rel = _safe_float(top1.get("relevance"), default=-1.0)
+        if rel < min_rel:
+            continue
+        scored.append((rel, ex))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    picked = scored[: max(1, n)]
+
+    out: list[dict[str, Any]] = []
+    for rel, ex in picked:
+        used = _as_list(ex.get("used_top6"))
+        top1 = _as_dict(used[0]) if used else {}
+        out.append(
+            {
+                "id": ex.get("id"),
+                "gold": ex.get("gold"),
+                "pred": ex.get("pred"),
+                "top1": {
+                    "doc_id": top1.get("doc_id"),
+                    "type": top1.get("type"),
+                    "law": top1.get("law"),
+                    "article": top1.get("article"),
+                    "relevance": rel,
+                },
+                "query_head": (str(ex.get("query_full") or "")[:140] + "…"),
+            }
+        )
+    return out
+
+
+def _lookup_statute_wrong(
+    wrong_sample: list[dict[str, Any]],
+    n: int,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ex in wrong_sample:
+        q = str(ex.get("query_full") or "")
+        if not LOOKUP_RE.search(q):
+            continue
+        used = _as_list(ex.get("used_top6"))
+        if not used:
+            continue
+        top1 = _as_dict(used[0])
+        if str(top1.get("type") or "") != "statute":
+            continue
+
+        out.append(
+            {
+                "id": ex.get("id"),
+                "gold": ex.get("gold"),
+                "pred": ex.get("pred"),
+                "top1": {
+                    "doc_id": top1.get("doc_id"),
+                    "type": top1.get("type"),
+                    "law": top1.get("law"),
+                    "article": top1.get("article"),
+                    "relevance": _safe_float(top1.get("relevance"), default=0.0),
+                },
+                "query_head": (q[:140] + "…"),
+            }
+        )
+        if len(out) >= max(1, n):
+            break
+    return out
+
+
+def _collect_unique_doc_ids(payload: dict[str, Any]) -> list[str]:
+    """
+    payload에서 doc_id들을 모아서 중복 제거 후 반환.
+    """
+    seen: set[str] = set()
+    ids: list[str] = []
+
+    # top1_freq
+    for r in _as_list(payload.get("top1_freq")):
+        if not isinstance(r, dict):
+            continue
+        did = str(r.get("doc_id") or "").strip()
+        if did and did not in seen:
+            seen.add(did)
+            ids.append(did)
+
+    # high_rel
+    for r in _as_list(payload.get("high_relevance_wrong")):
+        if not isinstance(r, dict):
+            continue
+        top1 = _as_dict(r.get("top1"))
+        did = str(top1.get("doc_id") or "").strip()
+        if did and did not in seen:
+            seen.add(did)
+            ids.append(did)
+
+    # lookup+statute
+    for r in _as_list(payload.get("lookup_statute_wrong")):
+        if not isinstance(r, dict):
+            continue
+        top1 = _as_dict(r.get("top1"))
+        did = str(top1.get("doc_id") or "").strip()
+        if did and did not in seen:
+            seen.add(did)
+            ids.append(did)
+
+    return ids
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Pick doc_id candidates from triage.json for deeper inspection",
+    )
+    ap.add_argument(
+        "--triage",
+        type=Path,
+        default=Path("artifacts/triage.json"),
+        help="Path to artifacts/triage.json",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=Path("artifacts/qa/doc_ids.json"),
+        help="Output JSON path",
+    )
+
+    ap.add_argument("--top1_n", type=int, default=20, help="Top1 doc_id freq top-N")
+    ap.add_argument("--highrel_n", type=int, default=10, help="High relevance wrong top-N")
+    ap.add_argument("--lookup_n", type=int, default=10, help="Lookup+statute wrong top-N")
+    ap.add_argument(
+        "--min_rel",
+        type=float,
+        default=0.12,
+        help="Minimum relevance threshold for high-relevance selection",
+    )
+
+    args = ap.parse_args()
+
+    triage = _read_json(args.triage)
+    wrong_sample_raw = triage.get("wrong_sample")
+    if not isinstance(wrong_sample_raw, list):
+        raise ValueError("triage.json must contain list field: wrong_sample")
+    wrong_sample: list[dict[str, Any]] = [x for x in wrong_sample_raw if isinstance(x, dict)]
+
+    payload: dict[str, Any] = {
+        "meta": {
+            "triage_path": str(args.triage),
+            "wrong_sample_n": len(wrong_sample),
+            "min_rel": float(args.min_rel),
+        },
+        "top1_freq": _top1_doc_id_freq(wrong_sample, int(args.top1_n)),
+        "high_relevance_wrong": _high_relevance_wrong(
+            wrong_sample, int(args.highrel_n), min_rel=float(args.min_rel)
+        ),
+        "lookup_statute_wrong": _lookup_statute_wrong(wrong_sample, int(args.lookup_n)),
+    }
+    payload["doc_ids"] = _collect_unique_doc_ids(payload)
+
+    _ensure_dir(args.out.parent)
+    args.out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(f"[OK] wrote: {args.out}")
+    print(f"     doc_ids: {len(payload['doc_ids'])}")
+    print("     next: uv run python -m scripts.qa.extract_docstore --ids", args.out)
+
+
+if __name__ == "__main__":
+    main()
+
+## File Path: scripts\qa\smoke_api.py
+import io
+import json
+import sys
+import urllib.parse
+import urllib.request
+from collections import Counter
+from contextlib import suppress
+from typing import Any, cast
+
+BASE = "http://127.0.0.1:8000/retrieve"
+MODES = ["sparse", "dense", "hybrid"]
+
+
+def _fetch(url: str) -> dict[str, Any]:
+    with urllib.request.urlopen(url) as response:
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+        data = response.read().decode("utf-8", errors="replace")
+        return json.loads(data)
+
+
+def _build_url(query: str, *, k: int, mode: str) -> str:
+    # 공백/긴 쿼리에도 안정적인 인코딩
+    encoded_query = urllib.parse.quote_plus(query)
+    return f"{BASE}?q={encoded_query}&k={k}&mode={mode}"
+
+
+def _summarize_hits(hits: list[dict[str, Any]]) -> tuple[Counter[str], Counter[str]]:
+    law: Counter[str] = Counter()
+    dtype: Counter[str] = Counter()
+    for h in hits:
+        law[str(h.get("law") or "None")] += 1
+        dtype[str(h.get("type") or "None")] += 1
+    return law, dtype
+
+
+def run_one(query: str, expected_law: str | None = None, k: int = 8) -> bool:
+    print("=" * 80)
+    print(f"Q: {query}")
+    ok = True
+
+    for mode in MODES:
+        url = _build_url(query, k=k, mode=mode)
+        try:
+            res = _fetch(url)
+        except Exception as e:
+            print(f"[{mode}] FAIL: {e}")
+            ok = False
+            continue
+
+        hits = res.get("hits")
+        if not isinstance(hits, list):
+            print(f"[{mode}] FAIL: invalid hits type={type(hits)}")
+            ok = False
+            continue
+
+        # 리스트 내부 요소가 dict인지 보장 (타입 안정성 확보)
+        valid_hits: list[dict[str, Any]] = [h for h in hits if isinstance(h, dict)]
+        laws, types = _summarize_hits(valid_hits)
+
+        top3 = valid_hits[:3]
+        top3_laws = [str(h.get("law") or "None") for h in top3]
+        top3_types = [str(h.get("type") or "None") for h in top3]
+
+        print(f"[{mode}] top3 law={top3_laws} | top3 type={top3_types}")
+        print(f"        law_dist={dict(laws)} | type_dist={dict(types)}")
+
+        if expected_law and expected_law not in top3_laws:
+            print(f"        !! EXPECTED_LAW_MISS (expected: {expected_law})")
+            ok = False
+
+    return ok
+
+
+def main() -> None:
+    # Windows PowerShell 콘솔 UTF-8 출력 깨짐 방지 (ruff SIM105 대응)
+    # sys.stdout이 런타임에는 TextIOWrapper이지만, 타입 체커는 TextIO로 볼 수 있음 -> cast로 해결
+    if hasattr(sys.stdout, "reconfigure"):
+        with suppress(Exception):
+            cast(io.TextIOWrapper, sys.stdout).reconfigure(encoding="utf-8")
+
+    # 기본 smoke 세트 (원하면 더 추가)
+    tests: list[tuple[str, str | None]] = [
+        ("정당방위 요건", "형법"),
+        ("긴급피난 성립요건", "형법"),
+        ("압수수색 영장 예외", "형사소송법"),
+        ("긴급체포 요건", "형사소송법"),
+        ("영장주의 헌법상 근거", "헌법"),
+        ("과잉금지원칙 판단", "헌법"),
+        ("정당", None),  # 다의어/노이즈
+        ("영장", None),  # 짧은 키워드
+    ]
+
+    # CLI로 단일 쿼리도 가능: python smoke_api.py "살인죄 구성요건"
+    if len(sys.argv) > 1:
+        q = sys.argv[1]
+        ok = run_one(q, expected_law=None, k=8)
+        sys.exit(0 if ok else 1)
+
+    all_ok = True
+    for q, exp in tests:
+        ok = run_one(q, expected_law=exp, k=8)
+        all_ok = all_ok and ok
+
+    print("=" * 80)
+    print("SMOKE RESULT:", "PASS" if all_ok else "FAIL")
+    sys.exit(0 if all_ok else 1)
+
+
+if __name__ == "__main__":
+    main()
+## File Path: scripts\qa\summarize_eval.py
+# scripts/qa/summarize_eval.py
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import io
+import json
+import re
+import statistics
+import sys
+from collections import Counter
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any, cast
+
+
+def _ensure_utf8_stdout() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        with contextlib.suppress(Exception):
+            cast(io.TextIOWrapper, sys.stdout).reconfigure(encoding="utf-8")
+
+
+def _read_csv_rows(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _read_ndjson(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if s:
+                rows.append(json.loads(s))
+    return rows
+
+
+def _pick_first_key(row: dict[str, Any], keys: Iterable[str]) -> str | None:
+    for k in keys:
+        v = row.get(k)
+        if v not in (None, ""):
+            return str(v)
+    return None
+
+
+def _normalize_id(x: Any) -> str | None:
+    if x is None:
+        return None
+    s = str(x).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(\.0+)?", s):
+        try:
+            return str(int(float(s)))
+        except Exception:
+            return s
+    return s
+
+
+def _normalize_choice(x: str | None) -> str | None:
+    if x is None:
+        return None
+    s = str(x).strip().upper()
+    if not s:
+        return None
+
+    digit_map = {"1": "A", "2": "B", "3": "C", "4": "D"}
+    circled_map = {"①": "A", "②": "B", "③": "C", "④": "D"}
+
+    if s in {"A", "B", "C", "D"}:
+        return s
+    if s in digit_map:
+        return digit_map[s]
+    if s in circled_map:
+        return circled_map[s]
+
+    for ch in reversed(s):
+        if ch in {"A", "B", "C", "D"}:
+            return ch
+        if ch in digit_map:
+            return digit_map[ch]
+        if ch in circled_map:
+            return circled_map[ch]
+    return None
+
+
+def _percentile(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    vs = sorted(values)
+    idx = int(round((p / 100) * (len(vs) - 1)))
+    idx = max(0, min(idx, len(vs) - 1))
+    return float(vs[idx])
+
+
+def _get_path(obj: Any, path: str) -> Any:
+    cur: Any = obj
+    for key in path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
+
+
+def _norm_law(x: Any) -> str:
+    s = str(x or "None").strip()
+    if s in {"형소", "형사소", "형사소송"}:
+        return "형사소송법"
+    return s
+
+
+def _norm_dtype(x: Any) -> str:
+    s = str(x or "None").strip().lower()
+    mapping = {
+        "rule": "rule_card",
+        "rulecard": "rule_card",
+        "rule-card": "rule_card",
+        "rule_card": "rule_card",
+        "statute": "statute",
+        "law": "statute",
+        "article": "statute",
+        "concept": "concept",
+        "note": "concept",
+        "concept_note": "concept",
+    }
+    return mapping.get(s, s)
+
+
+def _iter_retrieved_docs(debug_row: dict[str, Any]) -> list[dict[str, Any]]:
+    for p in ("retrieve.used", "retrieve.hits", "used"):
+        v = _get_path(debug_row, p)
+        if isinstance(v, list) and all(isinstance(x, dict) for x in v):
+            return list(v)
+    return []
+
+
+def _extract_latency_total_ms(debug_row: dict[str, Any]) -> float | None:
+    lat = debug_row.get("latency_ms")
+    if isinstance(lat, dict):
+        total = lat.get("total")
+        if isinstance(total, (int, float)):
+            return float(total)
+
+    for key in ("latency_total_ms", "total_latency_ms", "latency"):
+        v = debug_row.get(key)
+        if isinstance(v, (int, float)):
+            return float(v)
+    return None
+
+
+def _detect_repair(debug_row: dict[str, Any]) -> bool:
+    for key in ("repaired", "repair", "did_repair"):
+        v = debug_row.get(key)
+        if isinstance(v, bool):
+            return v
+
+    v2 = _get_path(debug_row, "llm.repair_used")
+    if isinstance(v2, bool):
+        return v2
+
+    v3 = _get_path(debug_row, "llm.parse_meta.repaired")
+    if isinstance(v3, bool):
+        return v3
+
+    raw = _get_path(debug_row, "llm.raw_output")
+    if isinstance(raw, str) and "repair" in raw.lower():
+        return True
+    raw2 = debug_row.get("raw_output")
+    return isinstance(raw2, str) and "repair" in raw2.lower()
+
+
+def _extract_question_text(dev_row: dict[str, str]) -> str:
+    for k in ("question", "query", "q", "prompt"):
+        v = dev_row.get(k)
+        if v and v.strip():
+            return v
+    for v in dev_row.values():
+        if len(v.strip()) >= 2:
+            return v
+    return ""
+
+
+KEY_EVIDENCE_TYPES = {"rule_card", "statute"}
+
+
+def _summarize_docs(docs: list[dict[str, Any]]) -> dict[str, Any]:
+    laws = Counter()
+    dtypes = Counter()
+
+    top3_laws: list[str] = []
+    top3_types: list[str] = []
+
+    for i, d in enumerate(docs):
+        law = _norm_law(d.get("law"))
+        dtype = _norm_dtype(d.get("type"))
+        laws[law] += 1
+        dtypes[dtype] += 1
+        if i < 3:
+            top3_laws.append(law)
+            top3_types.append(dtype)
+
+    has_key_evidence = any(_norm_dtype(d.get("type")) in KEY_EVIDENCE_TYPES for d in docs)
+    has_rule_card = any(_norm_dtype(d.get("type")) == "rule_card" for d in docs)
+    has_statute = any(_norm_dtype(d.get("type")) == "statute" for d in docs)
+    has_concept = any(_norm_dtype(d.get("type")) == "concept" for d in docs)
+
+    return {
+        "count": len(docs),
+        "laws": dict(laws),
+        "types": dict(dtypes),
+        "top3_laws": top3_laws,
+        "top3_types": top3_types,
+        "has_key_evidence": has_key_evidence,
+        "has_rule_card": has_rule_card,
+        "has_statute": has_statute,
+        "has_concept": has_concept,
+    }
+
+
+def _has_key_evidence(docs: list[dict[str, Any]], *, topn: int | None = None) -> bool:
+    span = docs if topn is None else docs[:topn]
+    for d in span:
+        if _norm_dtype(d.get("type")) in KEY_EVIDENCE_TYPES:
+            return True
+    return False
+
+
+def classify_wrong_case(*, debug_row: dict[str, Any] | None) -> str:
+    if debug_row is None:
+        return "unknown"
+
+    docs = _iter_retrieved_docs(debug_row)
+    if not docs:
+        return "retrieval_empty"
+
+    if not _has_key_evidence(docs, topn=None):
+        return "retrieval_no_key_evidence"
+
+    if not _has_key_evidence(docs, topn=3):
+        return "distractor_overflow"
+
+    return "reasoning_miss"
+
+
+def main() -> None:
+    _ensure_utf8_stdout()
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dev", type=Path, required=True, help="dev.csv path")
+    ap.add_argument("--pred", type=Path, required=True, help="predictions.csv path")
+    ap.add_argument("--debug", type=Path, required=True, help="debug.ndjson path")
+    ap.add_argument("--json", type=Path, default=None, help="write summary json to path")
+    ap.add_argument("--show-errors", type=int, default=0, help="print N wrong examples (0=off)")
+    args = ap.parse_args()
+
+    dev_rows = _read_csv_rows(args.dev)
+    pred_rows = _read_csv_rows(args.pred)
+    debug_rows = _read_ndjson(args.debug)
+
+    dev_by_id: dict[str, dict[str, str]] = {}
+    for idx, r in enumerate(dev_rows):
+        rid = _normalize_id(_pick_first_key(r, ("id", "qid", "question_id", "uid")))
+        if rid is None:
+            rid = str(idx)
+        dev_by_id[rid] = r
+
+    def _gold_from_dev(r: dict[str, str]) -> str | None:
+        return _normalize_choice(_pick_first_key(r, ("answer", "label", "gold", "y", "target")))
+
+    gold_by_id: dict[str, str] = {}
+    qtext_by_id: dict[str, str] = {}
+    for rid, r in dev_by_id.items():
+        g = _gold_from_dev(r)
+        if g is not None:
+            gold_by_id[rid] = g
+        qtext_by_id[rid] = _extract_question_text(r)
+
+    pred_by_id: dict[str, str] = {}
+    for idx, r in enumerate(pred_rows):
+        rid = _normalize_id(_pick_first_key(r, ("id", "qid", "question_id", "uid")))
+        if rid is None:
+            rid = str(idx)
+        pred = _normalize_choice(_pick_first_key(r, ("answer", "pred", "prediction", "y_pred")))
+        if pred is not None:
+            pred_by_id[rid] = pred
+
+    debug_by_id: dict[str, dict[str, Any]] = {}
+    for idx, r in enumerate(debug_rows):
+        rid = _normalize_id(_pick_first_key(r, ("id", "qid", "question_id", "uid")))
+        if rid is None:
+            rid = str(idx)
+        debug_by_id[rid] = r
+
+    ids = sorted(set(gold_by_id) & set(pred_by_id))
+    total = len(ids)
+    if total == 0:
+        print("No overlapping ids between dev and predictions.")
+        sys.exit(1)
+
+    correct = 0
+    repairs = 0
+    latency_vals: list[float] = []
+
+    wrong_reason = Counter()
+    evidence_any = Counter()
+
+    # answer-only friendly stats
+    parse_mode = Counter()
+    raw_normalized = Counter()
+
+    wrong_examples: list[dict[str, Any]] = []
+
+    for rid in ids:
+        gold = gold_by_id.get(rid)
+        pred = pred_by_id.get(rid)
+        if gold is None or pred is None:
+            continue
+
+        qtext = qtext_by_id.get(rid, "")
+        dbg = debug_by_id.get(rid)
+
+        if dbg is not None:
+            repairs += 1 if _detect_repair(dbg) else 0
+            lat = _extract_latency_total_ms(dbg)
+            if lat is not None:
+                latency_vals.append(lat)
+
+            pm = _get_path(dbg, "llm.parse_meta")
+            if isinstance(pm, dict):
+                parse_mode[str(pm.get("mode"))] += 1
+                raw_normalized[str(pm.get("raw_normalized"))] += 1
+
+            docs = _iter_retrieved_docs(dbg)
+            s = _summarize_docs(docs)
+
+            if s["has_rule_card"]:
+                evidence_any["rule_card"] += 1
+            if s["has_statute"]:
+                evidence_any["statute"] += 1
+            if s["has_concept"]:
+                evidence_any["concept"] += 1
+            if s["has_key_evidence"]:
+                evidence_any["key_evidence_any"] += 1
+
+        is_ok = pred == gold
+        if is_ok:
+            correct += 1
+            continue
+
+        reason = classify_wrong_case(debug_row=dbg)
+        wrong_reason[reason] += 1
+
+        if args.show_errors > 0 and len(wrong_examples) < args.show_errors:
+            docs2 = _iter_retrieved_docs(dbg or {})
+            s2 = _summarize_docs(docs2)
+            wrong_examples.append(
+                {
+                    "id": rid,
+                    "gold": gold,
+                    "pred": pred,
+                    "reason": reason,
+                    "top3_law": s2["top3_laws"],
+                    "top3_type": s2["top3_types"],
+                    "has_rule_card": s2["has_rule_card"],
+                    "has_statute": s2["has_statute"],
+                    "q_head": (qtext[:80] + "…") if len(qtext) > 80 else qtext,
+                }
+            )
+
+    acc = correct / total
+    repair_rate = repairs / total
+
+    lat_mean = statistics.mean(latency_vals) if latency_vals else None
+    lat_p95 = _percentile(latency_vals, 95) if latency_vals else None
+    lat_max = max(latency_vals) if latency_vals else None
+
+    wrong_total = total - correct
+    print("=" * 80)
+    print("EVAL SUMMARY (answer-only output; no expected-law heuristic)")
+    print(f"- total: {total}")
+    print(f"- accuracy: {acc:.6f} ({correct}/{total})")
+    print(f"- repair_rate: {repair_rate:.6f} ({repairs}/{total})")
+
+    if lat_mean is not None:
+        print(f"- latency_ms: mean={lat_mean:.2f}  p95={lat_p95:.2f}  max={lat_max:.2f}")
+    else:
+        print("- latency_ms: N/A (no latency info in debug)")
+
+    if parse_mode:
+        print(f"- llm_parse_mode_dist: {parse_mode}")
+    if raw_normalized:
+        print(f"- raw_normalized_dist: {raw_normalized}")
+
+    print("- wrong_breakdown:")
+    for k in (
+        "retrieval_empty",
+        "retrieval_no_key_evidence",
+        "distractor_overflow",
+        "reasoning_miss",
+        "unknown",
+    ):
+        v = int(wrong_reason.get(k, 0))
+        frac = (v / wrong_total) if wrong_total > 0 else 0.0
+        print(f"  - {k}: {v} ({frac:.3f})")
+
+    debug_n = len([1 for rid in ids if rid in debug_by_id])
+    print("- evidence_coverage (on debug-present cases):")
+    if debug_n == 0:
+        print("  - N/A (no debug rows matched by id)")
+    else:
+        rc = evidence_any.get("rule_card", 0) / debug_n
+        st = evidence_any.get("statute", 0) / debug_n
+        cp = evidence_any.get("concept", 0) / debug_n
+        ke = evidence_any.get("key_evidence_any", 0) / debug_n
+        print(f"  - rule_card_any_rate: {rc:.3f}")
+        print(f"  - statute_any_rate:    {st:.3f}")
+        print(f"  - concept_any_rate:    {cp:.3f}")
+        print(f"  - key_evidence_any_rate(rule_card|statute): {ke:.3f}")
+
+    if wrong_examples:
+        print("- wrong_examples:")
+        for ex in wrong_examples:
+            print(f"  - id={ex['id']} gold={ex['gold']} pred={ex['pred']} reason={ex['reason']}")
+            print(f"    q: {ex['q_head']}")
+            print(f"    top3_law={ex['top3_law']} | top3_type={ex['top3_type']}")
+            print(f"    has_rule_card={ex['has_rule_card']} has_statute={ex['has_statute']}")
+
+    out = {
+        "total": total,
+        "correct": correct,
+        "accuracy": acc,
+        "repair_count": repairs,
+        "repair_rate": repair_rate,
+        "latency_ms": {
+            "count": len(latency_vals),
+            "mean": lat_mean,
+            "p95": lat_p95,
+            "max": lat_max,
+        },
+        "llm_parse_meta": {
+            "mode_dist": dict(parse_mode),
+            "raw_normalized_dist": dict(raw_normalized),
+        },
+        "wrong_breakdown": dict(wrong_reason),
+        "evidence_coverage": {
+            "debug_n": debug_n,
+            "rule_card_any": int(evidence_any.get("rule_card", 0)),
+            "statute_any": int(evidence_any.get("statute", 0)),
+            "concept_any": int(evidence_any.get("concept", 0)),
+            "key_evidence_any": int(evidence_any.get("key_evidence_any", 0)),
+        },
+    }
+
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"- wrote_json: {args.json}")
+
+    print("=" * 80)
+
+
+if __name__ == "__main__":
+    main()
+
+## File Path: scripts\qa\tmp_top10_wiped_laws.py
+# scripts/qa/tmp_top10_wiped_laws_v2.py
+# Usage:
+#   uv run python scripts/qa/tmp_top10_wiped_laws_v2.py artifacts/debug.ndjson
+
+import json
+import re
+import sys
+from collections import Counter
+
+# 1) 법령명 후보 추출: 괄호(「」/『』) + 문장 내 패턴
+LAW_BRACKET_RE = re.compile(r"[「『](.+?)[」』]")
+
+# "화재예방, 소방시설 설치·유지 및 안전관리에 관한 법률" 같은 긴 이름도 잡고,
+# "A경비법인" 같은 오탐을 막기 위해 '한글로 시작'하도록 제한
+LAW_PHRASE_RE = re.compile(
+    r"(?:^|[\s\(\[\{<\"'“”‘’])"
+    r"([가-힣][가-힣0-9·,ㆍ･\-\s]{1,90}?"
+    r"(?:법률|기본법|특별법|법)"
+    r"(?:\s*시행령|\s*시행규칙)?)"
+    r"(?=$|[\s\)\]\}>\"'“”‘’\.,;:])"
+)
+
+# 2) 오탐 제거(필요하면 더 추가)
+BLACKLIST_EXACT = {
+    "방법", "기법", "문법", "용법", "수법", "요법", "해결법", "접근법", "활용법", "사용법", "운용법",
+    "공부법", "암기법", "학습법", "기출풀이법",
+}
+# "위법/불법" 같은 일반 단어가 섞인 경우 법률명으로 보지 않기
+BAD_CONTAINS = ("위법", "불법", "적법", "합법")
+
+def norm(s: str) -> str:
+    s = (s or "").strip()
+    s = re.sub(r"\s+", " ", s)
+    # 끝 구두점 정리
+    s = s.strip(" .,;:·")
+    return s
+
+def looks_like_law(name: str) -> bool:
+    name = norm(name)
+    if not name or len(name) < 2:
+        return False
+    if name in BLACKLIST_EXACT:
+        return False
+    # suffix 체크
+    if not (name.endswith("법") or name.endswith("법률") or name.endswith("기본법") or name.endswith("특별법")
+            or name.endswith("법 시행령") or name.endswith("법 시행규칙")
+            or name.endswith("법률 시행령") or name.endswith("법률 시행규칙")
+            or name.endswith("기본법 시행령") or name.endswith("기본법 시행규칙")
+            or name.endswith("특별법 시행령") or name.endswith("특별법 시행규칙")):
+        return False
+    # "부작위위법" 같은 케이스 제거: '위법/불법/적법/합법' 포함이면 법률명일 확률 낮음
+    if any(x in name for x in BAD_CONTAINS):
+        return False
+    return True
+
+def extract_laws(text: str) -> list[str]:
+    text = text or ""
+    cands = []
+
+    for m in LAW_BRACKET_RE.finditer(text):
+        inner = norm(m.group(1))
+        if looks_like_law(inner):
+            cands.append(inner)
+
+    for m in LAW_PHRASE_RE.finditer(text):
+        nm = norm(m.group(1))
+        if looks_like_law(nm):
+            cands.append(nm)
+
+    out = []
+    seen = set()
+    for nm in cands:
+        if nm not in seen:
+            out.append(nm); seen.add(nm)
+
+        # 시행령/시행규칙이면 모법도 같이 카운트
+        if nm.endswith(" 시행령"):
+            base = nm[:-len(" 시행령")].strip()
+            if looks_like_law(base) and base not in seen:
+                out.append(base); seen.add(base)
+        if nm.endswith(" 시행규칙"):
+            base = nm[:-len(" 시행규칙")].strip()
+            if looks_like_law(base) and base not in seen:
+                out.append(base); seen.add(base)
+
+    return out
+
+def is_context_wiped(o: dict) -> bool:
+    """
+    debug 구조 차이를 흡수:
+    - retrieve.context_wiped (infer.py)
+    - top-level context_wiped (혹시 다른 스키마)
+    - route/overlap_policy가 wipe를 의미하는 경우까지 포함
+    """
+    r = o.get("retrieve", {}) or {}
+    if "context_wiped" in r:
+        return bool(r.get("context_wiped"))
+    if "context_wiped" in o:
+        return bool(o.get("context_wiped"))
+
+    # fallback: route가 applied면 사실상 context empty로 간주하는 구현도 있음
+    route = r.get("route", {}) or {}
+    if bool(route.get("applied")) and route.get("mode") in ("missing_law", "ood"):
+        return True
+
+    ov = r.get("overlap_policy", {}) or {}
+    if bool(ov.get("context_wiped")):
+        return True
+
+    return False
+
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: uv run python scripts/qa/tmp_top10_wiped_laws_v2.py artifacts/debug.ndjson")
+        sys.exit(1)
+
+    p = sys.argv[1]
+    cnt = Counter()
+    wiped = 0
+
+    # sanity counters: 어떤 필드가 실제로 살아있는지 바로 보이게
+    wiped_by_retrieve_field = 0
+    wiped_by_top_field = 0
+
+    with open(p, encoding="utf-8") as f:
+        for line in f:
+            o = json.loads(line)
+
+            r = o.get("retrieve", {}) or {}
+            if bool(r.get("context_wiped")):
+                wiped_by_retrieve_field += 1
+            if bool(o.get("context_wiped")):
+                wiped_by_top_field += 1
+
+            if not is_context_wiped(o):
+                continue
+
+            wiped += 1
+            q = o.get("question", "") or ""
+            c = o.get("choices", "") or ""
+            txt = f"{q}\n{c}"
+            for law in extract_laws(txt):
+                cnt[law] += 1
+
+    print(f"total_context_wiped: {wiped}")
+    print(f"(sanity) wiped_by_retrieve.context_wiped: {wiped_by_retrieve_field}")
+    print(f"(sanity) wiped_by_top_level.context_wiped: {wiped_by_top_field}")
+    print("Top10 laws in context_wiped questions:")
+    for law, n in cnt.most_common(10):
+        print(f"{n:>3}  {law}")
+
+if __name__ == "__main__":
+    main()
+
+## File Path: scripts\qa\__init__.py
+
+## File Path: src\__init__.py
+
+## File Path: src\api\app.py
+## File Path: src/api/app.py
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from openai import OpenAI
+
+from src.core.config import settings
+from src.core.logging import setup_logging
+from src.domain.models import AgentRequest, AgentResponse
+from src.engine.infer import InferConfig, infer_core
+from src.retrieval.bm25_retriever import Bm25Retriever
+from src.retrieval.faiss_retriever import FaissRetriever
+from src.retrieval.hybrid_retriever import HybridRetriever
+
+logger = logging.getLogger(__name__)
+
+
+class AppState:
+    ready: bool = False
+    faiss_ready: bool = False
+    bm25_ready: bool = False
+    retriever: HybridRetriever | None = None
+
+    llm_client: OpenAI | None = None
+    infer_cfg: InferConfig = InferConfig()
+
+    # 동시 요청 제한 (서버 보호용)
+    infer_semaphore: asyncio.Semaphore | None = None
+
+
+state = AppState()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    setup_logging()
+    logger.info("Starting %s (%s)", settings.app_name, settings.environment)
+
+    # ---- init LLM client & semaphore ----
+    try:
+        # Sync Client 사용 (infer_core 내부에서 사용)
+        state.llm_client = OpenAI(api_key=settings.openai_api_key)
+        state.infer_semaphore = asyncio.Semaphore(10)  # 10~20 적절
+        logger.info("LLM client initialized.")
+    except Exception as e:
+        state.llm_client = None
+        state.infer_semaphore = None
+        logger.exception("Failed to init LLM client: %s", e)
+
+    # ---- load Retrievers ----
+    faiss_r: FaissRetriever | None = None
+    bm25_r: Bm25Retriever | None = None
+
+    try:
+        faiss_r = FaissRetriever(
+            index_path="artifacts/index/faiss.index",
+            docstore_path="artifacts/index/docstore.jsonl",
+            openai_api_key=settings.openai_api_key,
+            embed_model="text-embedding-3-small",
+        )
+        faiss_r.load()
+        state.faiss_ready = True
+        logger.info("FAISS loaded.")
+    except Exception as e:
+        state.faiss_ready = False
+        logger.exception("Failed to load FAISS: %s", e)
+
+    try:
+        bm25_r = Bm25Retriever(
+            bm25_path="artifacts/index/bm25.pkl",
+            docs_path="artifacts/index/bm25_docs.jsonl",
+            use_char_ngrams=True,
+        )
+        bm25_r.load()
+        state.bm25_ready = True
+        logger.info("BM25 loaded.")
+    except Exception as e:
+        state.bm25_ready = False
+        logger.exception("Failed to load BM25: %s", e)
+
+    if faiss_r and bm25_r and state.faiss_ready and state.bm25_ready:
+        state.retriever = HybridRetriever(dense=faiss_r, sparse=bm25_r)
+        state.ready = True
+        logger.info("LegalInferenceEngine is READY.")
+    else:
+        state.retriever = None
+        state.ready = False
+        logger.error("Retrievers NOT ready.")
+
+    yield
+
+    state.ready = False
+    state.retriever = None
+    state.llm_client = None
+    logger.info("Shutting down")
+
+
+app = FastAPI(title=settings.app_name, version=settings.version, lifespan=lifespan)
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "ready": state.ready,
+        "faiss_ready": state.faiss_ready,
+        "bm25_ready": state.bm25_ready,
+        "app": settings.app_name,
+        "version": settings.version,
+    }
+
+
+@app.get("/retrieve")
+async def retrieve(q: str, k: int = 8, mode: str = "hybrid"):
+    """디버그용 검색 API"""
+    if not state.retriever:
+        raise HTTPException(status_code=503, detail="retriever_not_ready")
+
+    # 동기 함수이므로 to_thread로 감싸는 것이 좋음 (가벼운 검색이면 그냥도 무방)
+    hits = await asyncio.to_thread(state.retriever.search, q, top_k=k, mode=mode)
+
+    return {
+        "query": q,
+        "k": k,
+        "mode": mode,
+        "hits": [
+            {
+                "doc_id": h.doc_id,
+                "score": h.score,
+                "type": h.type,
+                "law": h.law,
+                "article": h.article,
+                "text_head": h.text[:100],
+            }
+            for h in hits
+        ],
+    }
+
+
+async def _infer_answer_only(query: str) -> AgentResponse:
+    if not state.retriever or not state.llm_client:
+        raise HTTPException(status_code=503, detail="engine_not_ready")
+
+    sem = state.infer_semaphore
+    if sem is None:
+        sem = asyncio.Semaphore(1)  # fallback
+
+    async with sem:
+        # infer_core는 동기 함수이므로 thread pool에서 실행하여
+        # FastAPI 이벤트 루프를 차단하지 않음
+        ans, debug = await asyncio.to_thread(
+            infer_core,
+            query=query,
+            retriever=state.retriever,
+            llm_client=state.llm_client,
+            cfg=state.infer_cfg,
+        )
+
+        # 상세 정보는 로그에만 남김 (DTO 준수)
+        logger.info(f"[INFER] Q: {query[:30]}.. | A: {ans} | Docs: {debug.get('used_doc_ids')}")
+        return AgentResponse(answer=ans)
+
+
+@app.post("/inference", response_model=AgentResponse)
+async def inference(req: AgentRequest) -> AgentResponse:
+    """
+    제출용 메인 엔드포인트
+    """
+    return await _infer_answer_only(req.query)
+## File Path: src\api\__init__.py
+
+## File Path: src\core\config.py
+## File Path: src/core/config.py
+from __future__ import annotations
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = Field(default="legal-rag-agent", validation_alias="APP_NAME")
+    version: str = Field(default="0.1.0", validation_alias="APP_VERSION")
+    environment: str = Field(default="local", validation_alias="APP_ENV")
+
+    openai_api_key: str = Field(validation_alias="OPENAI_API_KEY")
+
+
+# Pyright는 환경 변수 로딩을 알 수 없어 인자 누락 에러를 띄웁니다.
+# 런타임에는 Pydantic이 처리하므로, 정적 분석 에러만 무시합니다.
+settings = Settings()  # type: ignore
+## File Path: src\core\logging.py
+from __future__ import annotations
+
+import logging
+
+
+def setup_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s - %(message)s",
+    )
+
+## File Path: src\core\__init__.py
+
+## File Path: src\domain\models.py
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class AgentRequest(BaseModel):
+    query: str = Field(
+        ...,
+        description="The multiple-choice legal question to be analyzed and answered",
+    )
+
+
+class AgentResponse(BaseModel):
+    answer: Literal["A", "B", "C", "D"] = Field(
+        ...,
+        description="The letter of the correct option",
+    )
+
+## File Path: src\domain\__init__.py
+
+## File Path: src\engine\infer.py
+# src/engine/infer.py
+from __future__ import annotations
+
+import dataclasses
+import json
+import random
+import re
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from openai import OpenAI, RateLimitError
+from openai.types.chat import ChatCompletionMessageParam
+
+from src.retrieval.hybrid_retriever import HybridRetriever, RetrievedDoc
+
+Answer = Literal["A", "B", "C", "D"]
+
+# ---------------------------
+# Output parsing (ANSWER only)
+# ---------------------------
+# strict parsing only (no fallback "any A/B/C/D in text" in parser)
+_ANSWER_LINE_RE = re.compile(r"^ANSWER\s*:\s*([ABCD])\s*$", re.IGNORECASE | re.MULTILINE)
+
+# ---------------------------
+# raw_output normalization (answer-only soft extraction)
+# ---------------------------
+_ANSWER_SOFT_RE = re.compile(r"\b([ABCD])\b", re.IGNORECASE)
+
+
+def _extract_answer_soft(raw: str) -> Answer | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+
+    # 1) strict format
+    m = _ANSWER_LINE_RE.search(s)
+    if m:
+        return m.group(1).upper()  # type: ignore
+
+    # 2) JSON {"answer":"A"} / {"ANSWER":"A"}
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                a = obj.get("answer") or obj.get("ANSWER")
+                if isinstance(a, str) and a.strip().upper() in {"A", "B", "C", "D"}:
+                    return a.strip().upper()  # type: ignore
+        except Exception:
+            pass
+
+    # 3) fallback: any standalone A/B/C/D token
+    m2 = _ANSWER_SOFT_RE.search(s)
+    if m2:
+        return m2.group(1).upper()  # type: ignore
+
+    return None
+
+
+def _normalize_raw_to_answer_line(raw: str) -> str:
+    """
+    포맷만 정규화:
+    - 이미 ANSWER: X가 있으면 원문 유지
+    - 아니면 JSON/기타에서 answer 뽑아서 "ANSWER: X" 한 줄로 변환
+    """
+    s = (raw or "").strip()
+    if not s:
+        return s
+    if _ANSWER_LINE_RE.search(s):
+        return s
+
+    a = _extract_answer_soft(s)
+    if a in {"A", "B", "C", "D"}:
+        return f"ANSWER: {a}"
+    return s
+
+
+# ---------------------------
+# question/choices parsing
+# ---------------------------
+_RETR_Q_RE = re.compile(
+    r"\[(?:QUESTION|Question)\]\s*(.*?)\s*(?:\n\[(?:CHOICES|Choices)\]|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+_CHOICES_BLOCK_RE = re.compile(r"\[(?:CHOICES|Choices)\]\s*(.*)\Z", re.IGNORECASE | re.DOTALL)
+_CHOICE_LINE_RE = re.compile(r"^\s*([ABCD])\s*[\.\)]\s*(.+)\s*$", re.MULTILINE)
+
+# ---------------------------
+# Basic normalization helpers
+# ---------------------------
+_PUNCT_RE = re.compile(r"[^\w가-힣]+", re.UNICODE)
+_WS_RE = re.compile(r"\s+")
+
+
+def _basic_norm(t: str) -> str:
+    s = (t or "").strip()
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _PUNCT_RE.sub(" ", s)
+    s = _WS_RE.sub(" ", s).strip()
+    return s
+
+
+ # retrieval 키워드에서 제거하고 싶은 대표 표현들
+_STOPWORDS_MIN = {"대한","설명","가장","옳은","옳지","않은","아닌","것","것은","다음","내용","없는","있는","관한","올바른","틀린","맞지","적절","부적절","해당","보기","선지","중","으로","에서","및","또는"}
+
+
+# 붙어쓰는 케이스도 stopword로 제거(예: "옳지않은", "아닌것")
+_STOPWORDS_GLUE = {"옳지않은","옳지않은것","옳지않은것은","옳지않은것이","맞지않은","맞지않은것","맞지않은것은","아닌것","아닌것은","틀린것","틀린것은","부적절한","적절하지않은","적절하지","잘못된"}
+
+
+# 조사/어미로 변형된 stopword를 가볍게 제거하기 위한 suffix
+_PARTICLE_SUFFIXES = ("으로써","으로서","으로부터","으로","에서","에게","에","의","은","는","이","가","을","를","과","와","도","만","까지","부터","중")
+
+def _strip_particle(tok: str) -> str:
+    t = tok.strip()
+    for suf in _PARTICLE_SUFFIXES:
+        if t.endswith(suf) and len(t) > len(suf) + 1:
+            return t[: -len(suf)]
+    return t
+
+
+def _is_retrieval_noise_token(tok: str) -> bool:
+    t = tok.strip()
+    if not t:
+        return True
+    if t in _STOPWORDS_MIN or t in _STOPWORDS_GLUE:
+        return True
+    base = _strip_particle(t)
+    if base in _STOPWORDS_MIN or base in _STOPWORDS_GLUE:
+        return True
+    return False
+
+
+# ---------------------------
+# Config
+# ---------------------------
+@dataclass(frozen=True)
+class InferConfig:
+    # retrieval
+    top_k: int = 6
+    retrieve_mode: str = "hybrid"
+
+    # overall context size budget (hard)
+    max_context_chars: int = 6500
+
+    # Phase 4/5 packing policy:
+    min_doc_chars_rule: int = 520
+    min_doc_chars_statute: int = 1200
+    min_doc_chars_concept: int = 420
+    min_doc_chars_other: int = 520
+
+    max_doc_chars_rule: int = 1200
+    max_doc_chars_statute: int = 2600
+    max_doc_chars_concept: int = 900
+    max_doc_chars_other: int = 1400
+
+    extra_weight_rule: int = 2
+    extra_weight_statute: int = 3
+    extra_weight_concept: int = 1
+    extra_weight_other: int = 1
+
+    # DEPRECATED (스키마/호환 유지용)
+    max_rule_cards_ratio: float = 1.0  # no longer used
+    max_statutes_ratio: float = 1.0  # no longer used
+    min_rule_cards_in_context: int = 3
+    min_statutes_in_context: int = 1
+    min_concepts_in_context: int = 0
+
+    # LLM rate-limit 보호 옵션
+    llm_max_concurrency: int = 0
+    llm_max_retries: int = 12
+    llm_retry_slack_s: float = 0.25
+    llm_max_sleep_s: float = 20.0
+
+    # llm
+    model: str = "gpt-4o-mini"
+    temperature: float = 0.0
+    max_tokens: int = 16  # ANSWER 1줄만 필요
+
+    # ---------------------------
+    # Stage 1: toggles
+    # ---------------------------
+    enable_query_cleaning: bool = True
+    enable_dynamic_boost: bool = True
+    enable_fixed_strategy_prompt: bool = True
+    force_temperature_zero_when_fixed_strategy: bool = True
+
+    # Stage 1: dynamic boost multipliers
+    boost_lookup_statute_mult: float = 1.20
+    boost_lookup_rule_card_mult: float = 0.90
+    boost_intent_law_match_mult: float = 1.15
+    boost_intent_law_mismatch_mult: float = 0.95
+
+    # retrieval query: choices token blend control
+    choices_extra_tokens_non_lookup: int = 4
+    choices_extra_tokens_lookup: int = 6
+
+    # ---------------------------
+    # (Existing) Law-anchor gate + overlap policy
+    # ---------------------------
+    law_anchor_gate: bool = True
+    law_anchor_strict: bool = True  # 매칭이 존재하면 "그 law만 통과"
+    law_anchor_min_hits_to_apply: int = 1  # 매칭이 이 개수 이상이면 strict 적용
+
+    overlap_policy_enabled: bool = True
+    overlap_metric: str = "recall"  # 현재는 recall만 지원
+    overlap_min: float = 0.080
+    overlap_min_q_tokens: int = 6
+    misrank_check_topn: int = 3  # top3 내에서만 mis-rank 교정
+    hard_drop_low_overlap: bool = True
+    wipe_context_when_no_good_docs: bool = True
+
+
+def _truncate(s: str, n: int) -> str:
+    t = (s or "").strip()
+    if n <= 0 or len(t) <= n:
+        return t
+    return t[:n].rstrip()
+
+
+# ---------------------------
+# Question intent (negative question) helpers
+# ---------------------------
+_NEG_PATTERNS = ("옳지 않은","옳지않은","틀린","틀린 것은","틀린것","아닌 것","아닌것","맞지 않은","맞지않은","적절하지 않은","부적절한","잘못된","틀린 설명","옳은 것은 아닌")
+
+_DOUBLE_NEG_HINTS = ("틀리지 않은","옳지 않은 것 아닌","옳지않은것아닌")
+
+def _is_negative_question(q: str) -> bool:
+    s = _basic_norm(q)
+    if any(x in s for x in _DOUBLE_NEG_HINTS):
+        return False
+    return any(p in s for p in _NEG_PATTERNS)
+
+
+def _forced_intent(question: str) -> str:
+    return "FALSE" if _is_negative_question(question) else "TRUE"
+
+
+# ---------------------------
+# Statute-lookup heuristic (budget adjustments)
+# ---------------------------
+_LOOKUP_KWS = {"법령상","규정","요건","사유","절차","기간","기한","기준","등록","허가","취소","정지","영업정지","결격","자본금","금액","과태료","벌금","징역","구류","과료","추징","몰수","열거","각 호","다음 각","몇","몇년","몇 월","일 이내","이내","이하","이상","미만","초과"}
+
+def _looks_like_statute_lookup(text: str) -> bool:
+    s = _basic_norm(text)
+    if any(k in s for k in _LOOKUP_KWS):
+        return True
+    return bool(re.search(r"\d+\s*(년|월|일|원|조|항|호)", s))
+
+
+def _adjust_config_for_query(full_text: str, cfg: InferConfig) -> InferConfig:
+    """
+    Mild adjustment only:
+    - if statute-lookup-ish: context budget을 조금 늘린다.
+    - + (Stage1) lookup이면 statute packing 우선순위를 살짝 더 준다(순서 유지, cap/weight만 미세조정).
+    """
+    if _looks_like_statute_lookup(full_text):
+        return dataclasses.replace(
+            cfg,
+            max_context_chars=max(cfg.max_context_chars, 8200),
+            max_doc_chars_statute=max(cfg.max_doc_chars_statute, 3600),
+            max_doc_chars_rule=min(cfg.max_doc_chars_rule, 1100),
+            extra_weight_statute=max(cfg.extra_weight_statute, 4),
+            extra_weight_rule=min(cfg.extra_weight_rule, 2),
+        )
+    return cfg
+
+
+# ---------------------------
+# Split question/choices
+# ---------------------------
+def _split_question_choices(raw: str) -> tuple[str, str]:
+    s = (raw or "").strip()
+    if not s:
+        return "", ""
+
+    m_q = _RETR_Q_RE.search(s)
+    if m_q:
+        q_part = (m_q.group(1) or "").strip()
+        m_c = _CHOICES_BLOCK_RE.search(s)
+        c_part = (m_c.group(1) or "").strip() if m_c else ""
+        lines = []
+        for mm in _CHOICE_LINE_RE.finditer(c_part):
+            lines.append(f"{mm.group(1).upper()}. {mm.group(2).strip()}")
+        return q_part or s, "\n".join(lines) if lines else c_part
+
+    lines = []
+    for mm in _CHOICE_LINE_RE.finditer(s):
+        lines.append(f"{mm.group(1).upper()}. {mm.group(2).strip()}")
+
+    if lines:
+        first = _CHOICE_LINE_RE.search(s)
+        q_part = s[: first.start()].strip() if first else s
+        return q_part, "\n".join(lines)
+
+    return s, ""
+
+
+# ---------------------------
+# (Stage 1-1) Retrieval query policy: "설명/옳지 않은/다음 ..." 키워드 제거
+# ---------------------------
+def _clean_retrieval_question_text(question: str, *, max_tokens: int = 32) -> str:
+    qn = _basic_norm(question)
+    if not qn:
+        return ""
+
+    toks: list[str] = []
+    for t in qn.split():
+        if _is_retrieval_noise_token(t):
+            continue
+        toks.append(t)
+
+    toks = toks[: max(0, int(max_tokens))]
+    return " ".join(toks).strip()
+
+
+_NUM_UNIT_RE = re.compile(r"(\d+\s*(?:년|월|일|원|조|항|호))")
+
+
+def _extract_choice_numeric_signals(choices: str, *, max_n: int = 8) -> list[str]:
+    """
+    choices 전체를 섞지 말고, 룩업에 도움되는 '숫자+단위' 신호만 소량 추출.
+    """
+    s = _basic_norm(choices)
+    if not s:
+        return []
+    cands = [m.group(1).replace(" ", "") for m in _NUM_UNIT_RE.finditer(s)]
+    # de-dup, preserve order
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in cands:
+        if not x or x in seen:
+            continue
+        out.append(x)
+        seen.add(x)
+        if len(out) >= max(0, int(max_n)):
+            break
+    return out
+
+
+def _build_retrieval_query(
+    question: str,
+    choices: str,
+    *,
+    cfg: InferConfig,
+    lookup: bool,
+) -> str:
+    """
+    Stage 1-1 강화:
+    - 기본은 Question 중심(노이즈 토큰 제거)
+    - choices는 (기본) 소량만 섞거나, (lookup) 숫자/단위 신호 위주로만 섞는다
+    """
+    q_raw = (question or "").strip()
+    c = (choices or "").strip()
+
+    if bool(cfg.enable_query_cleaning):
+        q_clean = _clean_retrieval_question_text(q_raw, max_tokens=32)
+        base_q = q_clean if q_clean else _basic_norm(q_raw)
+    else:
+        base_q = _basic_norm(q_raw)
+
+    if not c:
+        return base_q
+
+    # lookup이면 choices에서 숫자/단위 신호를 우선 추가(오염 최소)
+    if lookup:
+        sigs = _extract_choice_numeric_signals(c, max_n=int(cfg.choices_extra_tokens_lookup))
+        if not sigs:
+            return base_q
+        q_set = set(_basic_norm(base_q).split())
+        sigs = [x for x in sigs if x and x not in q_set]
+        return (base_q + " " + " ".join(sigs)).strip() if sigs else base_q
+
+    # non-lookup: 기존 방식(빈도 상위 토큰) but 더 보수적으로
+    c_toks_raw = _basic_norm(c).split()
+    c_toks: list[str] = []
+    for t in c_toks_raw:
+        if len(t) < 2:
+            continue
+        if _is_retrieval_noise_token(t):
+            continue
+        c_toks.append(t)
+
+    if not c_toks:
+        return base_q
+
+    cnt = Counter(c_toks)
+    extra_n = max(0, int(cfg.choices_extra_tokens_non_lookup))
+    extra = [t for (t, _n) in cnt.most_common(extra_n)]
+
+    q_set = set(_basic_norm(base_q).split())
+    extra = [t for t in extra if t not in q_set]
+    if not extra:
+        return base_q
+
+    return (base_q + " " + " ".join(extra)).strip()
+
+
+# ---------------------------
+# (Stage 1-4) Query type detection + dynamic boost
+# ---------------------------
+_PROC_KWS = ("영장","압수","수색","압수수색","압수 수색","구속","구속영장","체포","긴급체포","현행범","보석","구속적부","체포적부","증거","진술","신문","공소","기소","항소","상고","재심")
+
+_ACT_KWS = ("정당방위","긴급피난","정당행위","자구행위","구성요건","위법성","책임","고의","과실","착오","미수","예비","음모","중지미수","불능미수","공범","공동정범","교사","방조","죄수","상상적경합","실체적경합")
+
+def _detect_domain_intent(text: str) -> str:
+    """
+    returns: "criminal_procedure" | "criminal_act" | "unknown"
+    """
+    s = _basic_norm(text)
+    if not s:
+        return "unknown"
+    proc = sum(1 for k in _PROC_KWS if k and k in s)
+    act = sum(1 for k in _ACT_KWS if k and k in s)
+    if proc == 0 and act == 0:
+        return "unknown"
+    if proc > act:
+        return "criminal_procedure"
+    if act > proc:
+        return "criminal_act"
+    return "unknown"
+
+
+def _law_kind(law: str) -> str:
+    """
+    Normalize law field into:
+      - "criminal_act"
+      - "criminal_procedure_act"
+      - "other"
+    """
+    lk = re.sub(r"[^0-9A-Za-z가-힣]+", "", (law or "").strip()).lower()
+    if not lk:
+        return "other"
+    # tolerant matching
+    if "criminal_procedure_act" in lk or "criminalprocedureact" in lk or "형사소송법" in lk or "형소" in lk:
+        return "criminal_procedure_act"
+    if "criminal_act" in lk or "criminalact" in lk or "형법" in lk:
+        return "criminal_act"
+    return "other"
+
+
+def _set_or_replace_score(h: RetrievedDoc, new_score: float) -> RetrievedDoc:
+    # dataclass replace if possible, otherwise setattr fallback
+    try:
+        if dataclasses.is_dataclass(h):
+            return dataclasses.replace(h, score=new_score)  # type: ignore[arg-type]
+    except Exception:
+        pass
+    try:
+        setattr(h, "score", new_score)
+    except Exception:
+        # cannot set score -> just return original
+        return h
+    return h
+
+
+def _apply_dynamic_boost(
+    hits: list[RetrievedDoc],
+    *,
+    lookup: bool,
+    intent: str,
+    cfg: InferConfig,
+) -> tuple[list[RetrievedDoc], dict[str, Any]]:
+    info: dict[str, Any] = {
+        "enabled": bool(cfg.enable_dynamic_boost),
+        "lookup": bool(lookup),
+        "intent": str(intent),
+        "applied": False,
+        "multipliers": {
+            "lookup_statute": float(cfg.boost_lookup_statute_mult),
+            "lookup_rule_card": float(cfg.boost_lookup_rule_card_mult),
+            "intent_match": float(cfg.boost_intent_law_match_mult),
+            "intent_mismatch": float(cfg.boost_intent_law_mismatch_mult),
+        },
+        "top_before": [],
+        "top_after": [],
+    }
+    if not cfg.enable_dynamic_boost or not hits:
+        return hits, info
+
+    def m_for(h: RetrievedDoc) -> float:
+        m = 1.0
+        if lookup:
+            if getattr(h, "type", None) == "statute":
+                m *= float(cfg.boost_lookup_statute_mult)
+            if getattr(h, "type", None) == "rule_card":
+                m *= float(cfg.boost_lookup_rule_card_mult)
+
+        if intent == "criminal_procedure":
+            k = _law_kind(getattr(h, "law", "") or "")
+            if k == "criminal_procedure_act":
+                m *= float(cfg.boost_intent_law_match_mult)
+            elif k == "criminal_act":
+                m *= float(cfg.boost_intent_law_mismatch_mult)
+
+        if intent == "criminal_act":
+            k = _law_kind(getattr(h, "law", "") or "")
+            if k == "criminal_act":
+                m *= float(cfg.boost_intent_law_match_mult)
+            elif k == "criminal_procedure_act":
+                m *= float(cfg.boost_intent_law_mismatch_mult)
+
+        return m
+
+    # snapshot before (top5)
+    def _snap(lst: list[RetrievedDoc]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for h in lst[:5]:
+            out.append(
+                {
+                    "doc_id": getattr(h, "doc_id", None),
+                    "type": getattr(h, "type", None),
+                    "law": getattr(h, "law", None),
+                    "score": float(getattr(h, "score", 0.0)),
+                }
+            )
+        return out
+
+    info["top_before"] = _snap(hits)
+
+    rescored: list[tuple[int, RetrievedDoc, float]] = []
+    for i, h in enumerate(hits):
+        base = float(getattr(h, "score", 0.0))
+        mult = m_for(h)
+        new_s = base * mult
+        hh = _set_or_replace_score(h, new_s)
+        rescored.append((i, hh, new_s))
+
+    # stable sort by new score desc, then original order
+    rescored.sort(key=lambda x: (-x[2], x[0]))
+    hits2 = [h for (_i, h, _s) in rescored]
+
+    info["top_after"] = _snap(hits2)
+    info["applied"] = True
+    return hits2, info
+
+
+# ---------------------------
+# NEW (1): Law-name anchor gate (existing)
+# ---------------------------
+_LAW_BRACKET_RE = re.compile(r"[「『](.+?)[」』]")
+_LAW_PHRASE_RE = re.compile(r"([가-힣A-Za-z0-9·\s]{2,60}법(?:\s*시행령|\s*시행규칙)?)")
+
+
+def _law_key(s: str) -> str:
+    return re.sub(r"[^0-9A-Za-z가-힣]+", "", (s or "").strip())
+
+
+def _extract_law_anchors(question_text: str) -> list[str]:
+    q = (question_text or "").strip()
+    if not q:
+        return []
+
+    cands: list[str] = []
+
+    for m in _LAW_BRACKET_RE.finditer(q):
+        inner = (m.group(1) or "").strip()
+        if inner:
+            cands.append(inner)
+
+    for m in _LAW_PHRASE_RE.finditer(q):
+        s = (m.group(1) or "").strip()
+        if s:
+            cands.append(s)
+
+    keys: list[str] = []
+    seen: set[str] = set()
+    for s in cands:
+        k = _law_key(s)
+        if not k:
+            continue
+        if k not in seen:
+            keys.append(k)
+            seen.add(k)
+
+        if k.endswith("시행령") and len(k) > len("시행령") + 1:
+            base = k[: -len("시행령")]
+            if base and base not in seen:
+                keys.append(base)
+                seen.add(base)
+        if k.endswith("시행규칙") and len(k) > len("시행규칙") + 1:
+            base = k[: -len("시행규칙")]
+            if base and base not in seen:
+                keys.append(base)
+                seen.add(base)
+
+    keys.sort(key=lambda x: (-len(x), x))
+    return keys
+
+
+def _law_matches_anchor(law: str, anchors: list[str]) -> bool:
+    lk = _law_key(law)
+    if not lk or not anchors:
+        return False
+    for a in anchors:
+        if not a:
+            continue
+        if lk == a or lk.startswith(a) or a.startswith(lk):
+            return True
+    return False
+
+
+def _apply_law_anchor_gate(
+    hits: list[RetrievedDoc],
+    *,
+    question_text: str,
+    cfg: InferConfig,
+) -> tuple[list[RetrievedDoc], dict[str, Any]]:
+    info: dict[str, Any] = {
+        "enabled": bool(cfg.law_anchor_gate),
+        "anchors": [],
+        "strict": bool(cfg.law_anchor_strict),
+        "applied": False,
+        "matched_n": 0,
+        "dropped_n": 0,
+        "reason": "",
+    }
+    if not cfg.law_anchor_gate or not hits:
+        info["reason"] = "disabled_or_no_hits"
+        return hits, info
+
+    anchors = _extract_law_anchors(question_text)
+    info["anchors"] = anchors
+
+    if not anchors:
+        info["reason"] = "no_anchor_found_in_question"
+        return hits, info
+
+    matched = [h for h in hits if _law_matches_anchor(getattr(h, "law", "") or "", anchors)]
+    info["matched_n"] = len(matched)
+
+    if len(matched) >= int(cfg.law_anchor_min_hits_to_apply) and bool(cfg.law_anchor_strict):
+        dropped_n = len(hits) - len(matched)
+        info["dropped_n"] = dropped_n
+        info["applied"] = True
+        info["reason"] = "strict_keep_only_anchor_law"
+        return matched, info
+
+    if matched:
+        others = [h for h in hits if h not in matched]
+        info["applied"] = True
+        info["dropped_n"] = 0
+        info["reason"] = "soft_boost_anchor_law_to_front"
+        return matched + others, info
+
+    info["reason"] = "anchor_found_but_no_law_match_in_hits"
+    return hits, info
+
+
+# ---------------------------
+# NEW (2)(3): overlap-based misrank fix + hard drop + context wipe (existing)
+# ---------------------------
+def _tokens_for_overlap(text: str) -> set[str]:
+    s = _basic_norm(text)
+    if not s:
+        return set()
+    out: set[str] = set()
+    for t in s.split():
+        if len(t) < 2:
+            continue
+        if t.isdigit():
+            continue
+        if _is_retrieval_noise_token(t):
+            continue
+        out.add(t)
+    return out
+
+
+def _overlap_recall(q_tokens: set[str], doc_text: str) -> float:
+    if not q_tokens:
+        return 0.0
+    d_tokens = _tokens_for_overlap(doc_text)
+    if not d_tokens:
+        return 0.0
+    inter = q_tokens & d_tokens
+    return float(len(inter)) / float(max(1, len(q_tokens)))
+
+
+def _apply_overlap_policy(
+    hits: list[RetrievedDoc],
+    *,
+    question_text: str,
+    cfg: InferConfig,
+) -> tuple[list[RetrievedDoc], dict[str, Any], bool]:
+    info: dict[str, Any] = {
+        "enabled": bool(cfg.overlap_policy_enabled),
+        "metric": str(cfg.overlap_metric),
+        "overlap_min": float(cfg.overlap_min),
+        "min_q_tokens": int(cfg.overlap_min_q_tokens),
+        "misrank_check_topn": int(cfg.misrank_check_topn),
+        "q_tokens_n": 0,
+        "top_overlap": [],
+        "top1_overlap": None,
+        "max3_overlap": None,
+        "misrank_applied": False,
+        "misrank_moved_from": None,
+        "hard_drop_applied": False,
+        "dropped_n": 0,
+        "kept_n": len(hits),
+        "context_wiped": False,
+        "reason": "",
+    }
+
+    if not cfg.overlap_policy_enabled or not hits:
+        info["reason"] = "disabled_or_no_hits"
+        return hits, info, False
+
+    if str(cfg.overlap_metric).lower() != "recall":
+        info["reason"] = "unsupported_metric"
+        return hits, info, False
+
+    q_tokens = _tokens_for_overlap(question_text)
+    info["q_tokens_n"] = len(q_tokens)
+
+    if len(q_tokens) < int(cfg.overlap_min_q_tokens):
+        info["reason"] = "skip_short_question_tokens"
+        return hits, info, False
+
+    topn = min(int(cfg.misrank_check_topn), len(hits))
+    overlaps_pre: list[float] = []
+    for i in range(topn):
+        h = hits[i]
+        overlaps_pre.append(_overlap_recall(q_tokens, getattr(h, "text", "") or ""))
+
+    info["top_overlap"] = [round(x, 6) for x in overlaps_pre]
+
+    if overlaps_pre:
+        ov_top1 = overlaps_pre[0]
+        ov_best = max(overlaps_pre)
+        best_idx = overlaps_pre.index(ov_best)
+
+        if ov_top1 < float(cfg.overlap_min) and ov_best >= float(cfg.overlap_min) and best_idx > 0:
+            best = hits[best_idx]
+            new_hits = [best] + [h for j, h in enumerate(hits) if j != best_idx]
+            hits = new_hits
+            info["misrank_applied"] = True
+            info["misrank_moved_from"] = int(best_idx + 1)
+            info["reason"] = "misrank_fixed_by_overlap"
+        else:
+            info["reason"] = "no_misrank_fix_needed"
+
+    top3 = min(3, len(hits))
+    overlaps_post: list[float] = []
+    for i in range(top3):
+        h = hits[i]
+        overlaps_post.append(_overlap_recall(q_tokens, getattr(h, "text", "") or ""))
+
+    info["top1_overlap"] = round(overlaps_post[0], 6) if overlaps_post else None
+    info["max3_overlap"] = round(max(overlaps_post), 6) if overlaps_post else None
+
+    if bool(cfg.hard_drop_low_overlap):
+        kept: list[RetrievedDoc] = []
+        for h in hits:
+            ov = _overlap_recall(q_tokens, getattr(h, "text", "") or "")
+            if ov >= float(cfg.overlap_min):
+                kept.append(h)
+
+        info["hard_drop_applied"] = True
+        info["dropped_n"] = int(len(hits) - len(kept))
+        info["kept_n"] = int(len(kept))
+
+        if not kept and bool(cfg.wipe_context_when_no_good_docs):
+            info["context_wiped"] = True
+            info["reason"] = (info["reason"] + " | " if info["reason"] else "") + "harddrop_empty_context_wipe"
+            return [], info, True
+
+        hits = kept if kept else hits
+        if kept:
+            info["reason"] = (info["reason"] + " | " if info["reason"] else "") + "harddrop_kept_overlap_ge_min"
+
+    return hits, info, False
+
+
+# ---------------------------
+# Relevance filtering / thresholds (REMOVED)
+# ---------------------------
+def _filter_hits_by_relevance(
+    hits: list[RetrievedDoc],
+    *,
+    retr_q: str,
+    cfg: InferConfig,
+) -> tuple[list[RetrievedDoc], dict[str, Any]]:
+    _ = (retr_q, cfg)  # unused
+    return hits, {
+        "enabled": False,
+        "reason": "disabled (relevance/threshold formula removed)",
+        "kept": len(hits),
+        "dropped": 0,
+        "threshold": None,
+        "top_n": None,
+    }
+
+
+def _select_hits_for_context(
+    hits: list[RetrievedDoc],
+    *,
+    cfg: InferConfig,
+) -> tuple[list[RetrievedDoc], dict[str, Any]]:
+    if not hits:
+        return [], {
+            "enabled": True,
+            "policy": "keep_order_no_mix_no_cap",
+            "cap_enabled": False,
+            "orig_type_dist": {},
+            "selected_type_dist": {},
+            "selected_first_k_type_dist": {},
+            "dropped_rule": 0,
+            "dropped_statute": 0,
+            "dropped_other": 0,
+            "fallback_force_first": False,
+            "min_rule_cards_in_context": int(cfg.min_rule_cards_in_context),
+            "min_statutes_in_context": int(cfg.min_statutes_in_context),
+            "min_concepts_in_context": int(cfg.min_concepts_in_context),
+            "max_rule_cards_ratio": float(cfg.max_rule_cards_ratio),
+            "max_statutes_ratio": float(cfg.max_statutes_ratio),
+            "cap_rule": None,
+            "cap_statute": None,
+        }
+
+    orig_dist = Counter(str(h.type or "None") for h in hits)
+    first_k_dist = Counter(str(h.type or "None") for h in hits[: min(6, len(hits))])
+
+    info: dict[str, Any] = {
+        "enabled": True,
+        "policy": "keep_order_no_mix_no_cap",
+        "cap_enabled": False,
+        "orig_type_dist": dict(orig_dist),
+        "selected_type_dist": dict(orig_dist),
+        "selected_first_k_type_dist": dict(first_k_dist),
+        "dropped_rule": 0,
+        "dropped_statute": 0,
+        "dropped_other": 0,
+        "fallback_force_first": False,
+        "min_rule_cards_in_context": int(cfg.min_rule_cards_in_context),
+        "min_statutes_in_context": int(cfg.min_statutes_in_context),
+        "min_concepts_in_context": int(cfg.min_concepts_in_context),
+        "max_rule_cards_ratio": float(cfg.max_rule_cards_ratio),
+        "max_statutes_ratio": float(cfg.max_statutes_ratio),
+        "cap_rule": None,
+        "cap_statute": None,
+    }
+    return hits, info
+
+
+# ---------------------------
+# (4) Capacity policy (UPDATED):
+# - header: "[{k}] {T}\n"
+# - baseline min cap -> tail drop -> weighted expand
+# ---------------------------
+def _doc_type_key(h: RetrievedDoc) -> str:
+    t = str(getattr(h, "type", "") or "").strip()
+    return t if t else "other"
+
+
+def _min_cap_for_type(t: str, cfg: InferConfig) -> int:
+    if t == "statute":
+        return int(cfg.min_doc_chars_statute)
+    if t == "rule_card":
+        return int(cfg.min_doc_chars_rule)
+    if t == "concept":
+        return int(cfg.min_doc_chars_concept)
+    return int(cfg.min_doc_chars_other)
+
+
+def _max_cap_for_type(t: str, cfg: InferConfig) -> int:
+    if t == "statute":
+        return int(cfg.max_doc_chars_statute)
+    if t == "rule_card":
+        return int(cfg.max_doc_chars_rule)
+    if t == "concept":
+        return int(cfg.max_doc_chars_concept)
+    return int(cfg.max_doc_chars_other)
+
+
+def _weight_for_type(t: str, cfg: InferConfig) -> int:
+    if t == "statute":
+        return max(0, int(cfg.extra_weight_statute))
+    if t == "rule_card":
+        return max(0, int(cfg.extra_weight_rule))
+    if t == "concept":
+        return max(0, int(cfg.extra_weight_concept))
+    return max(0, int(cfg.extra_weight_other))
+
+
+@dataclass
+class _PackDoc:
+    rank: int
+    doc: RetrievedDoc
+    tkey: str
+    header: str
+    body: str
+    cap: int
+    max_cap: int
+    weight: int
+
+
+def _pack_context(
+    hits: list[RetrievedDoc],
+    *,
+    cfg: InferConfig,
+    orig_rank_by_id: dict[str, int] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    if not hits:
+        return "", []
+
+    sep = "\n\n"
+    max_total = int(cfg.max_context_chars)
+
+    docs: list[_PackDoc] = []
+    for rank, h in enumerate(hits, start=1):
+        tkey = _doc_type_key(h)
+        header = f"[{rank}] {tkey}\n"
+        body_full = (getattr(h, "text", "") or "").strip()
+
+        min_cap = _min_cap_for_type(tkey, cfg)
+        max_cap = min(len(body_full), _max_cap_for_type(tkey, cfg))
+        base_cap = min(len(body_full), min_cap, max_cap)
+
+        docs.append(
+            _PackDoc(
+                rank=rank,
+                doc=h,
+                tkey=tkey,
+                header=header,
+                body=body_full,
+                cap=int(base_cap),
+                max_cap=int(max_cap),
+                weight=int(_weight_for_type(tkey, cfg)),
+            )
+        )
+
+    def _total_len(dlist: list[_PackDoc]) -> int:
+        if not dlist:
+            return 0
+        body_sum = sum(len(d.header) + d.cap for d in dlist)
+        sep_sum = len(sep) * (len(dlist) - 1)
+        return body_sum + sep_sum
+
+    kept = docs[:]
+    total = _total_len(kept)
+
+    while kept and total > max_total:
+        kept.pop()
+        total = _total_len(kept)
+
+    if not kept:
+        d0 = docs[0]
+        avail = max_total - len(d0.header)
+        if avail <= 0:
+            ctx = d0.header[:max_total]
+            used = [
+                {
+                    "rank": 1,
+                    "orig_rank": (
+                        orig_rank_by_id.get(d0.doc.doc_id)
+                        if orig_rank_by_id and d0.doc.doc_id in orig_rank_by_id
+                        else None
+                    ),
+                    "doc_id": d0.doc.doc_id,
+                    "type": d0.doc.type,
+                    "law": d0.doc.law,
+                    "article": d0.doc.article,
+                    "score": float(getattr(d0.doc, "score", 0.0)),
+                    "char_budget": 0,
+                    "text_head": "",
+                    "full_text_included": False,
+                    "truncated_first_doc": True,
+                    "orig_text_len": int(len(d0.body)),
+                    "included_text_len": 0,
+                }
+            ]
+            return ctx, used
+
+        cap = min(len(d0.body), avail)
+        body_used = _truncate(d0.body, cap)
+        ctx = d0.header + body_used
+        used = [
+            {
+                "rank": 1,
+                "orig_rank": (
+                    orig_rank_by_id.get(d0.doc.doc_id)
+                    if orig_rank_by_id and d0.doc.doc_id in orig_rank_by_id
+                    else None
+                ),
+                "doc_id": d0.doc.doc_id,
+                "type": d0.doc.type,
+                "law": d0.doc.law,
+                "article": d0.doc.article,
+                "score": float(getattr(d0.doc, "score", 0.0)),
+                "char_budget": int(len(body_used)),
+                "text_head": body_used[:220],
+                "full_text_included": bool(len(body_used) >= len(d0.body)),
+                "truncated_first_doc": True,
+                "orig_text_len": int(len(d0.body)),
+                "included_text_len": int(len(body_used)),
+            }
+        ]
+        return ctx, used
+
+    remaining = max_total - total
+
+    while remaining > 0:
+        active: list[_PackDoc] = []
+        for d in kept:
+            room = min(d.max_cap, len(d.body)) - d.cap
+            if room > 0:
+                active.append(d)
+
+        if not active:
+            break
+
+        W = sum(max(0, d.weight) for d in active)
+        if W <= 0:
+            break
+
+        ideals: list[tuple[_PackDoc, float]] = [(d, (remaining * d.weight) / W) for d in active]
+        floors: dict[int, int] = {}
+        frac: list[tuple[float, int]] = []
+
+        used_alloc = 0
+        for d, ideal in ideals:
+            f = int(ideal)
+            room = d.max_cap - d.cap
+            f2 = min(f, room)
+            floors[id(d)] = f2
+            used_alloc += f2
+            frac.append((ideal - f, id(d))) # ideal - f는 “소수점(나머지)”
+
+        left = remaining - used_alloc
+        if left <= 0:
+            for d in active:
+                add = floors.get(id(d), 0)
+                d.cap += add
+            break
+
+        frac.sort(key=lambda x: (-x[0], x[1])) # 소수점 큰 순
+        for d in active:
+            d.cap += floors.get(id(d), 0)
+
+        i = 0
+        while left > 0 and active:
+            picked_id = frac[i % len(frac)][1] # 라운드 로빈
+            pick: _PackDoc | None = None
+            for d in active:
+                if id(d) == picked_id:
+                    pick = d
+                    break
+            if pick is None:
+                i += 1
+                continue
+
+            room = min(pick.max_cap, len(pick.body)) - pick.cap
+            if room <= 0:
+                active = [d for d in active if min(d.max_cap, len(d.body)) - d.cap > 0]
+                if not active:
+                    break
+                W2 = sum(max(0, d.weight) for d in active)
+                if W2 <= 0:
+                    break
+                ideals = [(d, (left * d.weight) / W2) for d in active]
+                floors = {}
+                frac = []
+                used_alloc2 = 0
+                for d, ideal in ideals:
+                    f = int(ideal)
+                    room2 = min(d.max_cap, len(d.body)) - d.cap
+                    f2 = min(f, room2)
+                    floors[id(d)] = f2
+                    used_alloc2 += f2
+                    frac.append((ideal - f, id(d)))
+                frac.sort(key=lambda x: (-x[0], x[1]))
+                for d in active:
+                    d.cap += floors.get(id(d), 0)
+                left -= used_alloc2
+                if left <= 0:
+                    break
+                i = 0
+                continue
+
+            pick.cap += 1
+            left -= 1
+            i += 1
+
+        remaining = max_total - _total_len(kept)
+        if remaining <= 0:
+            break
+
+    ctx_parts: list[str] = []
+    used: list[dict[str, Any]] = []
+    for d in kept:
+        body_used = _truncate(d.body, d.cap)
+        ctx_parts.append(d.header + body_used)
+
+        h = d.doc
+        orig_rank = None
+        if orig_rank_by_id is not None and getattr(h, "doc_id", None) in orig_rank_by_id:
+            orig_rank = orig_rank_by_id[h.doc_id]
+
+        used.append(
+            {
+                "rank": d.rank,
+                "orig_rank": orig_rank,
+                "doc_id": h.doc_id,
+                "type": h.type,
+                "law": h.law,
+                "article": h.article,
+                "score": float(getattr(h, "score", 0.0)),
+                "char_budget": int(len(body_used)),
+                "text_head": body_used[:220],
+                "full_text_included": bool(len(body_used) >= len(d.body)),
+                "truncated_first_doc": False,
+                "orig_text_len": int(len(d.body)),
+                "included_text_len": int(len(body_used)),
+            }
+        )
+
+    return sep.join(ctx_parts), used
+
+
+# ---------------------------
+# Answer-only parsing
+# ---------------------------
+def _parse_answer(raw: str) -> Answer | None:
+    m = _ANSWER_LINE_RE.search(raw or "")
+    if not m:
+        return None
+    return m.group(1).upper()  # type: ignore
+
+
+def _parse_llm_output(
+    raw: str,
+    *,
+    forced_intent: str,
+) -> tuple[Answer | None, dict[str, Any]]:
+    ans = _parse_answer(raw)
+    meta: dict[str, Any] = {
+        "forced_intent": forced_intent,
+        "answer": ans,
+        "mode": "answer_only",
+        "evidence": None,
+        "quote": None,
+        "citation_valid": None,
+        "citation_reason": "answer_only",
+    }
+    return ans, meta
+
+
+# ---------------------------
+# (Stage 1-3) Prompt: fixed strategy (T/F per choice internally)
+# ---------------------------
+def _build_prompt(
+    *,
+    question: str,
+    choices: str,
+    context: str,
+    forced_intent: str,
+    cfg: InferConfig,
+) -> list[ChatCompletionMessageParam]:
+    if bool(cfg.enable_fixed_strategy_prompt):
+        system = (
+            "너는 한국 법/규정 기반 4지선다(객관식) 풀이기다.\n"
+            "[FORCED_INTENT]를 반드시 따른다.\n"
+            "- FORCED_INTENT=TRUE : '옳은 것(참/정답인 진술)'을 고른다.\n"
+            "- FORCED_INTENT=FALSE : '옳지 않은 것(거짓/오답인 진술)'을 고른다.\n"
+            "\n"
+            "풀이 규칙(내부적으로만 수행, 출력에는 쓰지 말 것):\n"
+            "1) A~D 각 보기를 [CONTEXT]와 비교해 '일치/모순/불명확'으로 판정한다.\n"
+            "2) TRUE면: 가장 '일치'가 강한 보기를 고른다.\n"
+            "   FALSE면: 가장 '모순'이 강한 보기를 고른다.\n"
+            "3) 숫자/기간/금액/조문(조/항/호)처럼 룩업 성격이면, [CONTEXT]의 정확한 문구·수치 매칭을 최우선한다.\n"
+            "4) [CONTEXT]에 직접 근거가 없거나 전부 불명확이면, 질문/보기의 의미를 가장 잘 만족하는 보기를 고른다.\n"
+            "\n"
+            "중요: 추론은 내부적으로만 하고, 출력은 반드시 한 줄만.\n"
+            "출력 형식(추가 텍스트 금지):\n"
+            "ANSWER: A|B|C|D\n"
+        )
+    else:
+        # fallback (기존 톤 유지)
+        system = (
+            "너는 법/규정 기반 객관식(4지선다) 풀이기다.\n"
+            "[FORCED_INTENT]를 반드시 따른다.\n"
+            "- FORCED_INTENT=TRUE : '옳은 것(참/정답인 진술)'을 고른다.\n"
+            "- FORCED_INTENT=FALSE : '옳지 않은 것(거짓/오답인 진술)'을 고른다.\n"
+            "\n"
+            "출력은 아래 1줄만(추가 텍스트 금지):\n"
+            "ANSWER: A|B|C|D\n"
+        )
+
+    user = (
+        f"[QUESTION]\n{question.strip()}\n\n"
+        f"[FORCED_INTENT]\n{forced_intent}\n\n"
+        f"[CHOICES]\n{choices.strip() if choices.strip() else '(choices not provided)'}\n\n"
+        f"[CONTEXT]\n{context.strip() if context.strip() else '(no context)'}\n"
+    )
+
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+# ---------------------------
+# LLM concurrency + rate-limit helpers
+# ---------------------------
+_SEM_LOCK = threading.Lock()
+_SEM_CACHE: dict[int, threading.BoundedSemaphore] = {}
+
+
+def _get_llm_semaphore(max_conc: int) -> threading.BoundedSemaphore | None:
+    if max_conc <= 0:
+        return None
+    with _SEM_LOCK:
+        sem = _SEM_CACHE.get(max_conc)
+        if sem is None:
+            sem = threading.BoundedSemaphore(max_conc)
+            _SEM_CACHE[max_conc] = sem
+        return sem
+
+
+_TRY_AGAIN_RE = re.compile(r"try again in\s+(\d+)\s*(ms|s)", re.IGNORECASE)
+_RESET_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s)?\s*$", re.IGNORECASE)
+
+
+def _parse_seconds(v: str) -> float | None:
+    m = _RESET_RE.match((v or "").strip())
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if unit == "ms":
+        return num / 1000.0
+    return num
+
+
+def _retry_after_seconds(err: Exception) -> float | None:
+    resp = getattr(err, "response", None)
+    if resp is not None:
+        try:
+            headers = getattr(resp, "headers", None)
+            if headers:
+                ra = headers.get("retry-after")
+                if ra:
+                    sec = _parse_seconds(ra)
+                    if sec is not None:
+                        return sec
+                for k in ("x-ratelimit-reset-tokens", "x-ratelimit-reset-requests", "x-ratelimit-reset"):
+                    rv = headers.get(k)
+                    if rv:
+                        sec = _parse_seconds(rv)
+                        if sec is not None:
+                            return sec
+        except Exception:
+            pass
+
+    msg = str(err)
+    m = _TRY_AGAIN_RE.search(msg)
+    if m:
+        num = float(m.group(1))
+        unit = m.group(2).lower()
+        return num / 1000.0 if unit == "ms" else num
+
+    return None
+
+
+def _call_llm(client: OpenAI, *, messages: list[ChatCompletionMessageParam], cfg: InferConfig) -> str:
+    sem = _get_llm_semaphore(int(cfg.llm_max_concurrency))
+    last_err: Exception | None = None
+
+    for attempt in range(1, int(cfg.llm_max_retries) + 1):
+        try:
+            if sem is None:
+                res = client.chat.completions.create(
+                    model=cfg.model,
+                    messages=messages,
+                    temperature=cfg.temperature,
+                    max_tokens=cfg.max_tokens,
+                )
+            else:
+                with sem:
+                    res = client.chat.completions.create(
+                        model=cfg.model,
+                        messages=messages,
+                        temperature=cfg.temperature,
+                        max_tokens=cfg.max_tokens,
+                    )
+            return (res.choices[0].message.content or "").strip()
+
+        except RateLimitError as e:
+            last_err = e
+            base = _retry_after_seconds(e)
+            if base is None:
+                base = min(8.0, 1.3 ** (attempt - 1))
+            sleep_s = min(
+                float(cfg.llm_max_sleep_s),
+                float(base) + float(cfg.llm_retry_slack_s) + random.uniform(0.0, 0.35),
+            )
+            time.sleep(max(0.2, sleep_s))
+            continue
+
+        except Exception as e:
+            last_err = e
+            if attempt >= int(cfg.llm_max_retries):
+                raise
+            sleep_s = min(8.0, 1.5 ** (attempt - 1)) + random.uniform(0.0, 0.2)
+            time.sleep(max(0.2, sleep_s))
+            continue
+
+    raise last_err if last_err else RuntimeError("LLM call failed")
+
+
+def _repair_prompt(*, fixed_answer: Answer | None) -> str:
+    """
+    정책:
+    - 오직 "정답(A/B/C/D) 자체를 못 뽑는 경우"에만 2차 호출(리페어) 1회.
+    - ANSWER-only 포맷 강제.
+    """
+    if fixed_answer:
+        return (
+            "형식 검증 실패.\n"
+            f"중요: ANSWER는 이미 {fixed_answer} 로 결정되었으니 절대 바꾸지 마라.\n"
+            "아래 1줄만 다시 출력하라(추가 텍스트 금지):\n"
+            f"ANSWER: {fixed_answer}\n"
+        )
+
+    return (
+        "형식 검증 실패.\n"
+        "- ANSWER는 반드시 'ANSWER: A'처럼 A/B/C/D 중 하나여야 함(템플릿 그대로 출력 금지)\n"
+        "아래 1줄만 다시 출력하라(추가 텍스트 금지):\n"
+        "ANSWER: A|B|C|D\n"
+    )
+
+
+def infer_core(
+    *,
+    query: str,
+    retriever: HybridRetriever,
+    llm_client: OpenAI,
+    cfg: InferConfig,
+) -> tuple[Answer, dict[str, Any]]:
+    t0 = time.perf_counter()
+    q_raw = (query or "").strip()
+    if not q_raw:
+        return "A", {"error": "empty_query"}
+
+    question_text, choices_text = _split_question_choices(q_raw)
+
+    forced_intent = _forced_intent(question_text)
+
+    # Stage1: lookup/intent detection (for retrieval+boost+prompt)
+    lookup = _looks_like_statute_lookup(q_raw)
+    intent = _detect_domain_intent(f"{question_text}\n{choices_text}")
+
+    # Stage1: lookup이면 packing budget/weights 조정
+    cfg = _adjust_config_for_query(q_raw, cfg)
+
+    # Stage1: fixed-strategy면 temperature=0 강제(혹시 외부에서 cfg를 바꿔 호출해도 안정)
+    if bool(cfg.enable_fixed_strategy_prompt) and bool(cfg.force_temperature_zero_when_fixed_strategy):
+        if float(cfg.temperature) != 0.0:
+            cfg = dataclasses.replace(cfg, temperature=0.0)
+
+    # Stage1: retrieval query (Question 중심 + (lookup) 숫자신호만 소량)
+    retr_q = _build_retrieval_query(question_text, choices_text, cfg=cfg, lookup=lookup)
+
+    # ---- retrieve
+    t_retr0 = time.perf_counter()
+    hits0 = retriever.search(retr_q, top_k=cfg.top_k, mode=cfg.retrieve_mode)
+    t_retr1 = time.perf_counter()
+
+    orig_rank_by_id: dict[str, int] = {}
+    for idx, h in enumerate(hits0, start=1):
+        if getattr(h, "doc_id", None):
+            orig_rank_by_id[h.doc_id] = idx
+
+    # Stage1-4: dynamic boost (rerank by adjusted score)
+    hits1, dyn_boost_info = _apply_dynamic_boost(hits0, lookup=lookup, intent=intent, cfg=cfg)
+
+    # expected_law: removed
+    expected_law: str | None = None
+    law_info: dict[str, Any] = {
+        "enabled": False,
+        "reason": "disabled (no expected_law guess / no law-consistency filter)",
+    }
+
+    # ---- (existing) law-anchor gate
+    hits_law, law_anchor_info = _apply_law_anchor_gate(hits1, question_text=question_text, cfg=cfg)
+
+    # ---- (existing) overlap policy
+    hits_overlap, overlap_info, context_wiped = _apply_overlap_policy(
+        hits_law, question_text=question_text, cfg=cfg
+    )
+
+    # ---- legacy relevance filter (still disabled)
+    filt_hits, rel_info = _filter_hits_by_relevance(hits_overlap, retr_q=retr_q, cfg=cfg)
+
+    # ---- context selection + packing (skip/empty if wiped)
+    if context_wiped:
+        selected_hits, mix_info = _select_hits_for_context([], cfg=cfg)
+        packed_context, used_hits = "", []
+    else:
+        selected_hits, mix_info = _select_hits_for_context(filt_hits, cfg=cfg)
+        packed_context, used_hits = _pack_context(selected_hits, cfg=cfg, orig_rank_by_id=orig_rank_by_id)
+
+    messages = _build_prompt(
+        question=question_text,
+        choices=choices_text,
+        context=packed_context,
+        forced_intent=forced_intent,
+        cfg=cfg,
+    )
+
+    # ---- llm
+    t_llm0 = time.perf_counter()
+    raw0 = _call_llm(llm_client, messages=messages, cfg=cfg)
+    raw = _normalize_raw_to_answer_line(raw0)
+    raw_normalized = (raw != (raw0 or "").strip())
+    t_llm1 = time.perf_counter()
+
+    ans, parse_meta = _parse_llm_output(raw, forced_intent=forced_intent)
+
+    # ANSWER 자체를 못 뽑는 경우에만 1회 리페어
+    repair_used = False
+    fallback_ans: Answer = (ans or "A")
+
+    if ans is None:
+        repair_used = True
+        repair_msg: ChatCompletionMessageParam = {
+            "role": "user",
+            "content": _repair_prompt(fixed_answer=None),
+        }
+        repair_messages = messages + [repair_msg]
+        raw1 = _call_llm(llm_client, messages=repair_messages, cfg=cfg)
+        raw2 = _normalize_raw_to_answer_line(raw1)
+        raw2_normalized = (raw2 != (raw1 or "").strip())
+
+        ans2, parse_meta2 = _parse_llm_output(raw2, forced_intent=forced_intent)
+
+        if ans2 in {"A", "B", "C", "D"}:
+            parse_meta_first = parse_meta
+            parse_meta = {
+                **parse_meta2,
+                "repaired": True,
+                "repair_strategy": "answer_missing_only",
+                "raw_normalized": raw2_normalized,
+                "first": parse_meta_first,
+            }
+            ans = ans2
+            raw = raw2
+            raw_normalized = raw2_normalized
+        else:
+            parse_meta_first = parse_meta
+            parse_meta = {
+                **parse_meta2,
+                "repaired": True,
+                "repair_strategy": "answer_missing_only_failed",
+                "raw_normalized": raw2_normalized,
+                "first": parse_meta_first,
+            }
+            ans = fallback_ans
+            raw = (raw[:350] + " || repair=" + raw2[:350])
+
+    t1 = time.perf_counter()
+    parse_meta = {**parse_meta, "raw_normalized": bool(raw_normalized)}
+
+    debug: dict[str, Any] = {
+        "query": q_raw[:4000],
+        "question": question_text[:3000],
+        "choices": choices_text[:3000],
+        "answer": ans,
+        "stage1": {
+            "lookup": bool(lookup),
+            "intent": str(intent),
+            "dynamic_boost": dyn_boost_info,
+            "enable_query_cleaning": bool(cfg.enable_query_cleaning),
+            "enable_fixed_strategy_prompt": bool(cfg.enable_fixed_strategy_prompt),
+        },
+        "retrieve": {
+            "mode": cfg.retrieve_mode,
+            "top_k": cfg.top_k,
+            "n_hits": len(hits0),
+            "n_hits_after_dynamic_boost": len(hits1),
+            "n_hits_after_law_anchor": len(hits_law),
+            "n_hits_after_overlap_policy": len(hits_overlap),
+            "query": retr_q[:4000],
+            "used": used_hits,
+            "used_doc_ids": [h["doc_id"] for h in used_hits],
+            "expected_law": expected_law,
+            "law_filter": law_info,  # legacy placeholder
+            "law_anchor_gate": law_anchor_info,
+            "overlap_policy": overlap_info,
+            "relevance_filter": rel_info,
+            "pack_mix": mix_info,
+            "context_wiped": bool(context_wiped),
+            "pack_policy": "min_cap_then_tail_drop_then_weighted_expand",
+            "max_context_chars": int(cfg.max_context_chars),
+            "packed_context_chars": int(len(packed_context or "")),
+            "max_rule_cards_ratio": float(cfg.max_rule_cards_ratio),
+            "max_statutes_ratio": float(cfg.max_statutes_ratio),
+        },
+        "llm": {
+            "model": cfg.model,
+            "temperature": cfg.temperature,
+            "max_tokens": cfg.max_tokens,
+            "forced_intent": forced_intent,
+            "repair_used": repair_used,
+            "parse_meta": parse_meta,
+            "raw_output": (raw or "")[:500],
+        },
+        "latency_ms": {
+            "retrieve": int((t_retr1 - t_retr0) * 1000),
+            "llm": int((t_llm1 - t_llm0) * 1000),
+            "total": int((t1 - t0) * 1000),
+        },
+    }
+
+    return (ans or "A"), debug
+
+## File Path: src\engine\__init__.py
+
+## File Path: src\ingestion\schemas.py
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+DocType = Literal["statute", "rule_card", "concept"]
+
+
+class CorpusDoc(BaseModel):
+    doc_id: str = Field(..., description="Stable unique id, e.g. rulecard:000123")
+    type: DocType
+    text: str
+
+    # metadata
+    law: str | None = None  # "형법" / "형사소송법" / None
+    article: str | None = None  # e.g. "제10조"
+    tags: list[str] = Field(default_factory=list)
+    source: str | None = None  # file path or dataset name
+    created_at: str | None = None  # ISO string
+    version: str = "v1"
+
+## File Path: src\ingestion\__init__.py
+
+## File Path: src\retrieval\bm25_retriever.py
+from __future__ import annotations
+
+import json
+import pickle
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from rank_bm25 import BM25Okapi
+
+
+@dataclass(frozen=True)
+class RetrievedDoc:
+    doc_id: str
+    score: float
+    type: str
+    law: str | None
+    article: str | None
+    tags: list[str]
+    source: str | None
+    text: str
+
+
+_WS_RE = re.compile(r"\s+")
+_PUNCT_RE = re.compile(r"[^\w가-힣]+", re.UNICODE)
+
+
+def _basic_normalize(text: str) -> str:
+    s = (text or "").strip()
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _PUNCT_RE.sub(" ", s)
+    s = _WS_RE.sub(" ", s).strip()
+    return s
+
+
+def _tokenize(
+    text: str, *, use_char_ngrams: bool, ngram_min: int, ngram_max: int
+) -> list[str]:
+    s = _basic_normalize(text)
+    if not s:
+        return []
+    tokens = s.split(" ")
+    if not use_char_ngrams:
+        return [t for t in tokens if t]
+
+    ngrams: list[str] = []
+    for tok in tokens:
+        t = tok.strip()
+        if not t:
+            continue
+        L = len(t)
+        if ngram_min > L:
+            continue
+        for n in range(ngram_min, min(ngram_max, L) + 1):
+            for i in range(0, L - n + 1):
+                ngrams.append(t[i : i + n])
+    out = tokens + ngrams
+    return [x for x in out if x]
+
+
+class Bm25Retriever:
+    def __init__(
+        self,
+        *,
+        bm25_path: str,
+        docs_path: str,
+        use_char_ngrams: bool = False,
+        ngram_min: int = 2,
+        ngram_max: int = 3,
+    ) -> None:
+        self.bm25_path = Path(bm25_path)
+        self.docs_path = Path(docs_path)
+
+        self.use_char_ngrams = use_char_ngrams
+        self.ngram_min = ngram_min
+        self.ngram_max = ngram_max
+
+        self.bm25: BM25Okapi | None = None
+        self.docs: list[dict[str, Any]] = []
+
+    def load(self) -> None:
+        if not self.bm25_path.exists():
+            raise FileNotFoundError(f"BM25 file not found: {self.bm25_path}")
+        if not self.docs_path.exists():
+            raise FileNotFoundError(f"BM25 docs not found: {self.docs_path}")
+
+        with self.bm25_path.open("rb") as f:
+            self.bm25 = pickle.load(f)
+
+        self.docs = []
+        with self.docs_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                self.docs.append(json.loads(s))
+
+    def search(self, query: str, *, top_k: int = 8) -> list[RetrievedDoc]:
+        if self.bm25 is None:
+            raise RuntimeError("BM25 retriever not loaded. Call load() first.")
+
+        q = (query or "").strip()
+        if not q:
+            return []
+
+        q_tokens = _tokenize(
+            q,
+            use_char_ngrams=self.use_char_ngrams,
+            ngram_min=self.ngram_min,
+            ngram_max=self.ngram_max,
+        )
+        if not q_tokens:
+            return []
+
+        scores = self.bm25.get_scores(q_tokens)
+        k = max(1, top_k)
+
+        # scores는 numpy array일 수 있음 -> 리스트로 변환하면 안전
+        scores_list: list[float] = list(scores)
+
+        idxs = sorted(range(len(scores_list)), key=lambda i: scores_list[i], reverse=True)[:k]
+
+        out: list[RetrievedDoc] = []
+        for idx in idxs:
+            if idx < 0 or idx >= len(self.docs):
+                continue
+            rec = self.docs[idx]
+
+            tags = rec.get("tags")
+            if not isinstance(tags, list):
+                tags = []
+
+            out.append(
+                RetrievedDoc(
+                    doc_id=str(rec.get("doc_id", "")),
+                    score=float(scores_list[idx]),
+                    type=str(rec.get("type", "")),
+                    law=rec.get("law"),  # type: ignore
+                    article=rec.get("article"),  # type: ignore
+                    tags=[str(t) for t in tags],
+                    source=rec.get("source"),  # type: ignore
+                    text=str(rec.get("text") or ""),
+                )
+            )
+        return out
+
+## File Path: src\retrieval\faiss_retriever.py
+# src/retrieval/faiss_retriever.py
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import faiss
+import numpy as np
+from openai import OpenAI
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
+
+
+@dataclass(frozen=True)
+class RetrievedDoc:
+    doc_id: str
+    score: float
+    type: str
+    law: str | None
+    article: str | None
+    tags: list[str]
+    source: str | None
+    text: str
+
+
+class FaissRetriever:
+    def __init__(
+        self,
+        *,
+        index_path: str,
+        docstore_path: str,
+        openai_api_key: str,
+        embed_model: str = "text-embedding-3-small",
+    ) -> None:
+        self.index_path = Path(index_path)
+        self.docstore_path = Path(docstore_path)
+        self.embed_model = embed_model
+        self.client = OpenAI(api_key=openai_api_key)
+
+        self.index: Any = None  # faiss.Index 타입이 없으므로 Any
+        self.docstore: list[dict[str, Any]] = []
+        self.normalized: bool = False
+
+    def _read_index_mmap(self, path: Path) -> Any:
+        """
+        Windows에서 read_index()가 통째로 메모리에 올리며 bad_alloc이 나는 경우가 있어
+        가능하면 MMAP(그리고 read-only) 플래그로 로드한다.
+        """
+        flags = 0
+        if hasattr(faiss, "IO_FLAG_MMAP"):
+            flags |= faiss.IO_FLAG_MMAP
+        if hasattr(faiss, "IO_FLAG_READ_ONLY"):
+            flags |= faiss.IO_FLAG_READ_ONLY
+
+        if flags:
+            return faiss.read_index(str(path), flags)
+        return faiss.read_index(str(path))
+
+    def load(self) -> None:
+        if not self.index_path.exists():
+            raise FileNotFoundError(f"FAISS index not found: {self.index_path}")
+        if not self.docstore_path.exists():
+            raise FileNotFoundError(f"Docstore not found: {self.docstore_path}")
+
+        # 여기만 핵심 변경 (mmap 로드)
+        self.index = self._read_index_mmap(self.index_path)
+
+        # docstore 로드
+        self.docstore = []
+        with self.docstore_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                self.docstore.append(json.loads(s))
+
+        # docstore[0]["normalized"]로 cosine/IP 사용 여부 확인 (없으면 False)
+        self.normalized = bool(self.docstore and self.docstore[0].get("normalized", False))
+
+    @retry(
+        retry=retry_if_exception_type(Exception),
+        stop=stop_after_attempt(5),
+        wait=wait_exponential(multiplier=2, min=1, max=20),
+    )
+    def _embed(self, text: str) -> np.ndarray:
+        res = self.client.embeddings.create(model=self.embed_model, input=[text])
+        vec = np.array(res.data[0].embedding, dtype=np.float32)[None, :]
+        if self.normalized:
+            faiss.normalize_L2(vec)
+        return vec
+
+    def search(self, query: str, *, top_k: int = 8) -> list[RetrievedDoc]:
+        if self.index is None:
+            raise RuntimeError("Retriever not loaded. Call load() first.")
+        q = (query or "").strip()
+        if not q:
+            return []
+
+        qv = self._embed(q)
+        k = max(1, top_k)
+
+        distances, indices = self.index.search(qv, k)
+
+        results: list[RetrievedDoc] = []
+        dist_list: list[float] = distances[0].tolist()
+        idx_list: list[int] = indices[0].tolist()
+
+        for score, idx in zip(dist_list, idx_list, strict=True):
+            if idx < 0:
+                continue
+            if idx >= len(self.docstore):
+                continue
+
+            rec = self.docstore[idx]
+            doc_id = str(rec.get("doc_id", ""))
+            doc_type = str(rec.get("type", ""))
+            text = str(rec.get("text", ""))
+
+            tags = rec.get("tags")
+            if not isinstance(tags, list):
+                tags = []
+
+            results.append(
+                RetrievedDoc(
+                    doc_id=doc_id,
+                    score=float(score),
+                    type=doc_type,
+                    law=rec.get("law"),  # type: ignore
+                    article=rec.get("article"),  # type: ignore
+                    tags=[str(t) for t in tags],
+                    source=rec.get("source"),  # type: ignore
+                    text=text,
+                )
+            )
+
+        return results
+
+## File Path: src\retrieval\hybrid_retriever.py
+# src/retrieval/hybrid_retriever.py
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from src.retrieval.bm25_retriever import Bm25Retriever
+from src.retrieval.bm25_retriever import RetrievedDoc as SparseDoc
+from src.retrieval.faiss_retriever import FaissRetriever
+from src.retrieval.faiss_retriever import RetrievedDoc as DenseDoc
+
+
+@dataclass(frozen=True)
+class RetrievedDoc:
+    doc_id: str
+    score: float  # fused score (RRF + tiny boosts)
+    type: str
+    law: str | None
+    article: str | None
+    tags: list[str]
+    source: str | None
+    text: str
+
+
+def _type_boost(doc_type: str) -> float:
+    """
+    RRF score scale:
+      rrf_k=60, top ranks ~ 1/(60+1) ~= 0.016
+
+    Boost는 RRF를 압도하면 안 되므로 "작게" (RRF 몇 랭크 차이 정도)만 준다.
+    """
+    if doc_type == "rule_card":
+        return 0.006
+    if doc_type == "statute":
+        return 0.003
+    return 0.0
+
+
+# -----------------------------
+# (2) Query expansion (NO strong boosting)
+# -----------------------------
+# 의도:
+# - "강부스팅" 없이, 쿼리 자체를 살짝 풍부하게 만들어
+#   dense/sparse 양쪽 recall을 올리고 RRF가 좋은 후보를 뽑게 한다.
+# - 확장된 토큰이 과하게 컨텍스트를 오염시키지 않도록 "짧고 안전한" 키워드만 추가한다.
+
+_ANCHOR_HINTS: dict[str, str] = {
+    # 기존 3법 정조준
+    "영장주의": "헌법 제12조 제16조 체포 구속 압수 수색 영장",
+    "살인죄 구성요건": "형법 제250조 살인 구성요건",
+    "정당방위": "형법 제21조 정당방위",
+    # [NEW] 추가 법령: 키워드만 "쿼리 확장"으로 주입 (부스팅 없음)
+    "경비업": "경비업법 허가 등록 자본금 경비원 경비지도사 결격사유 행정처분 취소 영업정지",
+    "청원경찰": "청원경찰법 임용 배치 직무 복무 결격사유 교육 감독",
+    "소방": "소방기본법 화재 예방 소방활동 긴급구조 소방대장 권한 명령",
+}
+
+
+def _expand_query(query: str) -> str:
+    q = (query or "").strip()
+    if not q:
+        return q
+
+    # 1) anchor expansion: "포함"이면 확장
+    for k, v in _ANCHOR_HINTS.items():
+        if k in q:
+            return f"{q} {v}"
+
+    # 2) light heuristic expansions (기존 유지)
+    if "구성요건" in q and "형법" not in q:
+        return f"{q} 형법"
+
+    if any(k in q for k in ["영장", "압수", "수색", "체포", "구속"]) and "헌법" not in q:
+        return f"{q} 헌법 형사소송법"
+
+    return q
+
+
+# -----------------------------
+# (3) NO law-boost (disabled)
+# -----------------------------
+def _law_boost(query: str, law: str | None) -> float:
+    # 요청사항: "강부스팅 없이 쿼리 확장만"
+    # => law 기반 부스팅은 완전히 0으로 비활성화.
+    return 0.0
+
+
+def _rrf_fuse(
+    dense: list[DenseDoc],
+    sparse: list[SparseDoc],
+    *,
+    k: int,
+    query: str,
+    rrf_k: int = 60,
+) -> list[RetrievedDoc]:
+    """
+    Reciprocal Rank Fusion:
+      score(doc) = Σ 1 / (rrf_k + rank_in_list)
+    where rank starts at 1.
+    """
+    fused: dict[str, float] = {}
+    meta: dict[str, RetrievedDoc] = {}
+
+    def _add(list_docs: Iterable[DenseDoc | SparseDoc], weight: float = 1.0) -> None:
+        for rank, d in enumerate(list_docs, start=1):
+            key = d.doc_id
+            fused[key] = fused.get(key, 0.0) + weight * (1.0 / (rrf_k + rank))
+            if key not in meta:
+                meta[key] = RetrievedDoc(
+                    doc_id=d.doc_id,
+                    score=0.0,
+                    type=d.type,
+                    law=d.law,
+                    article=d.article,
+                    tags=d.tags,
+                    source=d.source,
+                    text=d.text,
+                )
+
+    _add(dense, weight=1.0)
+    _add(sparse, weight=1.0)
+
+    out: list[RetrievedDoc] = []
+    for doc_id, score in fused.items():
+        m = meta[doc_id]
+        # NOTE: law_boost는 0.0 고정(비활성화)
+        out.append(
+            RetrievedDoc(
+                doc_id=doc_id,
+                score=float(score + _type_boost(m.type) + _law_boost(query, m.law)),
+                type=m.type,
+                law=m.law,
+                article=m.article,
+                tags=m.tags,
+                source=m.source,
+                text=m.text,
+            )
+        )
+
+    out.sort(key=lambda d: d.score, reverse=True)
+    return out[: max(1, k)]
+
+
+class HybridRetriever:
+    def __init__(self, *, dense: FaissRetriever, sparse: Bm25Retriever) -> None:
+        self.dense = dense
+        self.sparse = sparse
+
+    def load(self) -> None:
+        self.dense.load()
+        self.sparse.load()
+
+    def search(
+        self,
+        query: str,
+        *,
+        top_k: int = 8,
+        mode: str = "hybrid",
+    ) -> list[RetrievedDoc]:
+        m = (mode or "hybrid").lower()
+        if m not in {"hybrid", "dense", "sparse"}:
+            m = "hybrid"
+
+        # query expansion only
+        expanded_query = _expand_query(query)
+
+        # candidate pool expansion
+        candidate_k = min(max(top_k * 4, top_k), 50)
+
+        if m == "dense":
+            dd = self.dense.search(expanded_query, top_k=top_k)
+            return [
+                RetrievedDoc(
+                    doc_id=d.doc_id,
+                    score=float(d.score),
+                    type=d.type,
+                    law=d.law,
+                    article=d.article,
+                    tags=d.tags,
+                    source=d.source,
+                    text=d.text,
+                )
+                for d in dd
+            ]
+
+        if m == "sparse":
+            sd = self.sparse.search(expanded_query, top_k=top_k)
+            return [
+                RetrievedDoc(
+                    doc_id=d.doc_id,
+                    score=float(d.score),
+                    type=d.type,
+                    law=d.law,
+                    article=d.article,
+                    tags=d.tags,
+                    source=d.source,
+                    text=d.text,
+                )
+                for d in sd
+            ]
+
+        # hybrid
+        dd = self.dense.search(expanded_query, top_k=candidate_k)
+        sd = self.sparse.search(expanded_query, top_k=candidate_k)
+
+        # fuse (no law-boost)
+        return _rrf_fuse(dd, sd, k=top_k, query=query)
+## File Path: src\retrieval\__init__.py
+
+## File Path: tests\test_health.py
+## File Path: tests/test_health.py
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from src.api.app import app
+
+
+def test_health_ok():
+    # lifespan 파라미터 제거 (또는 with TestClient(app) as client: 패턴 사용)
+    with TestClient(app) as client:
+        res = client.get("/health")
+        assert res.status_code == 200
+
+        data = res.json()
+        assert data["status"] == "ok"
+        assert "ready" in data
+        assert "faiss_ready" in data
+        assert "bm25_ready" in data
+## File Path: tests\__init__.py
+

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyCharm
+.idea/
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Environment Variables (보안!)
+.env
+
+# MacOS
+.DS_Store
+
+# mypy / ruff / pytest cache
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/

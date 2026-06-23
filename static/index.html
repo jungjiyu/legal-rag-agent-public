@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>법령 RAG Agent</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app">
+    <div class="header">
+      <div class="header-title">
+        법령 RAG Agent
+        <span class="header-badge">RAG Console</span>
+      </div>
+      <div class="header-sub">
+        형법 · 형사소송법 중심의 관련 조문 탐색 및 요약 지원
+      </div>
+    </div>
+
+    <div class="input-card">
+      <div class="section-label">질문 입력</div>
+
+      <div class="mode-row">
+        <button class="mode-btn active" data-mode="qa" type="button">질의응답</button>
+        <button class="mode-btn" data-mode="search" type="button">문서 검색</button>
+      </div>
+
+      <div class="query-row">
+        <textarea
+          class="query-input"
+          id="queryInput"
+          placeholder="형법·형사소송법 관련 질문을 입력하세요. 예: 정당방위가 성립하려면 어떤 요건이 필요한가요?"
+        ></textarea>
+        <button class="send-btn" id="sendBtn" type="button">질의하기</button>
+      </div>
+
+      <div class="examples">
+        <span class="section-label inline-label">예시</span>
+        <button class="example-chip" type="button">긴급체포 요건</button>
+        <button class="example-chip" type="button">정당방위 성립 요건</button>
+        <button class="example-chip" type="button">살인죄 구성요건</button>
+        <button class="example-chip" type="button">현행범 체포 요건</button>
+        <button class="example-chip" type="button">압수수색 영장 예외</button>
+        <button class="example-chip" type="button">긴급피난 성립 요건</button>
+      </div>
+    </div>
+
+    <div class="response-area" id="responseArea">
+      <div class="answer-card fade-in" id="answerCard">
+        <div class="section-label">핵심 답변</div>
+        <div class="answer-letter" id="answerLetter">QA</div>
+        <div class="answer-text" id="answerText"></div>
+        <div class="answer-sub" id="answerSub"></div>
+        <div class="meta-row" id="metaRow"></div>
+      </div>
+
+      <div class="section-label evidence-label">근거 문서</div>
+      <div class="evidence-grid fade-in" id="evidenceGrid"></div>
+
+      <div class="debug-toggle" id="debugToggle">
+        <span class="debug-toggle-icon" id="debugIcon">▶</span>
+        <span class="debug-toggle-label">개발자 / 검증 정보</span>
+      </div>
+
+      <div id="debugPanel" class="debug-panel fade-in">
+        <div class="debug-card debug-card-spacing">
+          <div class="section-label debug-section-label">실행 지표</div>
+          <div id="debugStats"></div>
+        </div>
+
+        <div class="debug-card">
+          <div class="section-label debug-section-label">검색 결과 전체</div>
+          <table class="doc-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>타입</th>
+                <th>법령</th>
+                <th>조문</th>
+                <th>점수</th>
+                <th>텍스트</th>
+              </tr>
+            </thead>
+            <tbody id="docTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

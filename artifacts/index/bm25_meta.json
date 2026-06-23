@@ -1,0 +1,13 @@
+{
+  "created_at": "2026-02-13T14:51:00.856563+00:00",
+  "bm25_class": "rank_bm25.BM25Okapi",
+  "docs_indexed": 1814,
+  "tokenizer": {
+    "type": "basic_whitespace_plus_optional_char_ngrams",
+    "use_char_ngrams": true,
+    "ngram_min": 2,
+    "ngram_max": 3,
+    "max_chars": 0
+  },
+  "corpus_hash": "d7aba59c2d44684f065675d9c6fc2f0ee906a0d6bf0137471a76beedb83bcbff"
+}
